@@ -120,6 +120,12 @@ python -m multi_agent.main
 
 Enter a task, such as `Explain Python decorators and write a simple example`. It prints each worker the manager selects and each review status. At the end, it prints the research, code, and last review, then whether the final code was approved. It uses no MCP tools, and the code it writes is never run.
 
+To compare sequential and parallel workers, without needing Ollama:
+
+```bash
+python -m multi_agent.parallel_demo
+```
+
 ### RAG assistant
 
 ```bash
@@ -246,6 +252,8 @@ Python enforces two limits, whatever the model chooses. When either one stops th
 
 The verdict at the end counts a review only if it ran after the code was last written. An approval of an earlier version doesn't count.
 
+**Sequential and parallel.** The three workers above run one after another, because each needs the result before it. Independent workers can run together with `asyncio.gather`: the work fans out to all of them, then their results fan back in. `parallel_demo.py` imitates three workers by sleeping for 3, 2, and 4 seconds. One at a time, they take about 9 seconds, the sum. Together, they take about 4, the longest. The manager doesn't run workers in parallel.
+
 **RAG.** Retrieval, then augmentation, then generation: embed the question, pick the document whose embedding is most similar, put that document in the prompt, and ask the model to answer only from it.
 
 ## Project structure
@@ -261,7 +269,8 @@ The verdict at the end counts a review only if it ran after the code was last wr
 │   ├── coding_agent.py   # Worker: writes code from the research and feedback
 │   ├── reviewer_agent.py # Worker: reviews the code
 │   ├── state.py          # Each worker's output, run history, and revision count
-│   └── llm.py            # The model call they all share
+│   ├── llm.py            # The model call they all share
+│   └── parallel_demo.py  # Times simulated workers run one by one and together
 ├── runner.py             # Multi-step agent over both MCP servers
 ├── loop.py               # Plans and runs one action at a time until finished
 ├── state.py              # What the agent has done for the current request
