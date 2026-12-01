@@ -1,20 +1,23 @@
-from pathlib import Path
-
 from fastmcp import Client
 
-# Found next to this file, so it works from any folder
-SERVER_PATH = Path(__file__).parent / "server.py"
+# Without a limit, a server that stops responding blocks the agent forever
+TIMEOUT_SECONDS = 30
 
 
-async def connect():
+async def connect(server):
     """
-    Starts the MCP server and connects to it.
+    Connects to an MCP server, starting it first if it's a local script.
+
+    Args:
+        server (Path | str): A server script such as TIME_SERVER, or the URL of
+            a server already running over HTTP.
 
     Returns:
         Client: The connected client, to pass to the other functions.
     """
 
-    client = Client(SERVER_PATH)
+    # timeout limits each request; init_timeout limits connecting
+    client = Client(server, timeout=TIMEOUT_SECONDS, init_timeout=TIMEOUT_SECONDS)
     await client.__aenter__()
 
     return client

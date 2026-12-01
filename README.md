@@ -12,6 +12,10 @@ The code talks to Ollama through its OpenAI-compatible API, so it can also run a
 | Roles | `assistant.py` | Choose a teacher, Python expert, travel guide, motivational coach, or interviewer at startup |
 | Tools chosen by a planner | `planner.py` | An LLM decides whether to tell the time, roll a die, or generate a password |
 | MCP tool server | `mcp_tools/` | The tools run on a FastMCP server that the assistant starts and connects to |
+| Multi-step agent | `runner.py`, `loop.py` | Answers one request that may need several tools, from more than one server |
+| Multiple MCP servers | `mcp_tools/mcp_manager.py` | A tool registry sends each tool call to the server that offers it |
+| Resources and prompts | `mcp_tools/weather_server/` | The weather server also lists its cities and offers a report prompt |
+| Remote MCP | `mcp_tools/weather_server/` | The weather server can also run over HTTP |
 | File commands | `assistant.py`, `data/` | Summarize, explain, or ask questions about `.txt` files in `data/` |
 | Keyword retriever | `retriever.py` | Ranks knowledge documents by the words they share with a question |
 | RAG assistant | `rag.py`, `knowledge/` | Finds the most relevant knowledge document using embeddings and answers only from it |
@@ -50,7 +54,9 @@ The code talks to Ollama through its OpenAI-compatible API, so it can also run a
    | --- | --- | --- |
    | `BASE_URL` | `http://localhost:11434/v1` | Ollama's OpenAI-compatible endpoint |
    | `API_KEY` | `ollama` | Ollama ignores the value, but the OpenAI client refuses to start if it's empty |
-   | `MODEL` | `qwen3:4b` | Chat model used by `assistant.py`, `planner.py`, and `rag.py`. `assistant.py` exits if it isn't set |
+   | `MODEL` | `qwen3:4b` | Chat model used by `assistant.py`, `runner.py`, `planner.py`, and `rag.py`. `assistant.py` and `runner.py` exit if it isn't set |
+   | `WEATHER_SERVER_URL` | `http://127.0.0.1:8000/mcp` | Optional. Makes `runner.py` use a weather server running over HTTP. Leave it empty to start the server locally |
+   | `MCP_TOKEN` | any long random text | Used only by `auth_example.py` |
 
    `.env` is in `.gitignore`. Don't commit it.
 
@@ -77,6 +83,34 @@ Pick a role (1–5), or press any other key for a general assistant. Then type:
 
 File commands read only `.txt` files placed directly inside `data/`, and they don't add anything to the conversation history.
 
+### Agent
+
+```bash
+python runner.py
+```
+
+It lists the tools from both servers, answers one question, and exits. For example, `What is the current time and what is the weather in Delhi?` uses both servers. It prints each action the planner selects and what the tool returned, followed by the final answer.
+
+Unlike the assistant, it has no roles, memory, or file commands. The assistant uses only the time server, so it has no weather tool.
+
+#### Weather server over HTTP
+
+In one terminal, start the server and leave it running:
+
+```bash
+python mcp_tools/weather_server/server.py --http
+```
+
+In another, point the agent at it:
+
+```bash
+WEATHER_SERVER_URL=http://127.0.0.1:8000/mcp python runner.py
+```
+
+Press Ctrl+C in the first terminal to stop the server.
+
+**This is for learning only.** It has no authentication and no HTTPS, so it listens only on `127.0.0.1`, which other computers can't reach.
+
 ### RAG assistant
 
 ```bash
@@ -97,7 +131,7 @@ To add knowledge, put more `.txt` files in `knowledge/` and restart.
 
 ## How it works
 
-**Tool use.** When `assistant.py` starts, it launches the MCP server in `mcp_tools/server.py` and asks which tools it offers. The planner's prompt is built from those tool names and descriptions, so a tool added to the server is available without changing any other code. Each message, except file commands and `quit`, then goes to the planner first:
+**Tool use.** When `assistant.py` starts, it launches the time server in `mcp_tools/time_server/server.py` and asks which tools it offers. The planner's prompt is built from those tool names and descriptions, so a tool added to the server is available without changing any other code. Each message, except file commands and `quit`, then goes to the planner first:
 
 ```text
 User message → planner (LLM) → tool name or "none"
@@ -109,22 +143,59 @@ User message → planner (LLM) → tool name or "none"
               result is printed
 ```
 
-The planner's reply is only a suggestion. A tool runs only if the reply exactly matches a name the MCP server reported, so any other reply runs nothing. The server stops when the assistant exits, including after Ctrl+C.
+The planner's reply is only a suggestion. A tool runs only if the reply exactly matches a name the MCP server reported, so any other reply runs nothing. The server stops when the assistant exits. After Ctrl+C at the `You :` prompt, the assistant only exits once you also press Enter.
 
 To try the MCP tools without the assistant, use the client functions directly:
 
 ```python
 import asyncio
+from mcp_tools import TIME_SERVER
 from mcp_tools.mcp_client import connect, disconnect, discover_tools, execute_tool
 
 async def main():
-    client = await connect()
+    client = await connect(TIME_SERVER)
     print([tool.name for tool in await discover_tools(client)])
     print(await execute_tool(client, "roll_dice", {"sides": 20}))
     await disconnect(client)
 
 asyncio.run(main())
 ```
+
+**Multiple servers.** There are two MCP servers: the time server (`get_current_time`, `roll_dice`, `generate_password`) and the weather server (`get_weather`, which needs a `city` and returns made-up sample data for Delhi, London, Paris, and Sydney). `create_tool_registry` connects to both and records which client offers each tool, so a caller names only the tool. It refuses two tools with the same name. To see it work, without needing Ollama:
+
+```bash
+python registry_demo.py
+```
+
+**Agent loop.** `runner.py` creates a state for the request (`state.py`), then `loop.py` repeats these steps:
+
+```text
+planner → {"tool": ..., "arguments": {...}} → executor → registry → the tool's server
+   ▲                                                                       │
+   └────────────── observation, saved in the state ◄───────────────────────┘
+
+planner → "finish" → the model writes the final answer from the observations
+```
+
+- A tool error, such as an unknown tool, bad arguments, or a timeout, is saved as the observation, so the planner can choose again.
+- A planner reply that isn't usable JSON is asked for again.
+- The loop stops after 5 steps. The answer then says it may be incomplete.
+
+A request that needs two tools makes four model calls: two tool choices, `finish`, and the final answer.
+
+**Tools, resources, and prompts.** An MCP server can offer all three. The planner only chooses tools.
+
+| Primitive | What it is | On the weather server |
+| --- | --- | --- |
+| Tool | An action | `get_weather(city)` |
+| Resource | Data to read | `weather://cities` |
+| Prompt | A reusable instruction | `weather_report(city)` |
+
+`python resource_demo.py` lists the resources and reads the city list. The prompt returns only an instruction, not weather data, and the agent doesn't use it yet.
+
+**Timeouts.** Connecting to a server, and each request to it, is limited to 30 seconds.
+
+**Authentication.** `auth_example.py` shows a token check: it rejects a missing or wrong token, and lets nobody in if `MCP_TOKEN` isn't set. No server calls it yet. Authorization, which limits what each client may do, isn't built.
 
 **RAG.** Retrieval, then augmentation, then generation: embed the question, pick the document whose embedding is most similar, put that document in the prompt, and ask the model to answer only from it.
 
@@ -133,10 +204,22 @@ asyncio.run(main())
 ```text
 .
 ├── assistant.py          # Main assistant: roles, memory, file commands, tools
-├── planner.py            # LLM planner that chooses one of the discovered tools
+├── planner.py            # LLM planners: one tool for assistant.py, or the next action and its arguments
+├── runner.py             # Multi-step agent over both MCP servers
+├── loop.py               # Plans and runs one action at a time until finished
+├── state.py              # What the agent has done for the current request
+├── executor.py           # Runs a planned action through the tool registry
+├── registry_demo.py      # Lists both servers' tools and calls get_weather
+├── resource_demo.py      # Reads the weather server's city list resource
+├── auth_example.py       # Example token check; not used by any server
 ├── mcp_tools/
-│   ├── server.py         # FastMCP server with the time, dice, and password tools
-│   └── mcp_client.py     # Starts the server, lists its tools, and runs them
+│   ├── __init__.py       # Paths of the MCP servers
+│   ├── time_server/
+│   │   └── server.py     # FastMCP server with the time, dice, and password tools
+│   ├── weather_server/
+│   │   └── server.py     # Weather tool, resource, and prompt; stdio or HTTP
+│   ├── mcp_client.py     # Connects to a server, lists its tools, and runs them
+│   └── mcp_manager.py    # Tool registry across several servers
 ├── tools/
 │   ├── tools.py          # Time, dice, password, and file-reading functions
 │   └── tool_manager.py   # Earlier, non-MCP way of running tools; still tested
@@ -157,13 +240,14 @@ asyncio.run(main())
 python -m unittest
 ```
 
-The tests don't call a model, so they run quickly and don't need Ollama. They report `OK (expected failures=3)`. Each of the three expected failures marks a known limitation, such as keyword matching treating "Explain time complexity" as a time request. They're there to show those limits are real.
+The tests don't call a model, so they don't need Ollama. Some start the local MCP servers. They report `OK (expected failures=3)`. Each of the three expected failures marks a known limitation, such as keyword matching treating "Explain time complexity" as a time request. They're there to show those limits are real.
 
 `tests/test_file_tool.py` is a script rather than a test, so it prints a "file not found" message during the run. That's expected.
 
 ## Limitations
 
-- **The planner picks one tool per message.** A request that needs two tools, like "generate a password and roll a dice", runs neither.
+- **The assistant's planner picks one tool per message.** A request that needs two tools, like "generate a password and roll a dice", runs neither.
+- **The agent answers one question per run, with at most 5 steps.** It also rewrites tool results in its final answer, so compare anything exact, such as a password, with the printed observation.
 - **Each message waits for an extra model call.** The planner answers before the main reply, which adds a few seconds with larger models.
 - **RAG uses only the single best document.** It always returns something, even for unrelated questions, so the prompt tells the model to say when the answer isn't in it. Questions spanning two documents get partial answers.
 - **Embeddings are recomputed every time `rag.py` starts.** Nothing is stored between runs.
@@ -175,7 +259,7 @@ The tests don't call a model, so they run quickly and don't need Ollama. They re
 | `openai` | Talking to Ollama's OpenAI-compatible API |
 | `python-dotenv` | Loading settings from `.env` |
 | `numpy` | Cosine similarity |
-| `fastmcp` | The MCP tool server and the client that connects to it |
+| `fastmcp` | The MCP tool servers and the client that connects to them |
 
 ## Naming note
 
