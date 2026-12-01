@@ -12,7 +12,7 @@ The code talks to Ollama through its OpenAI-compatible API, so it can also run a
 | Roles | `assistant.py` | Choose a teacher, Python expert, travel guide, motivational coach, or interviewer at startup |
 | Tools chosen by a planner | `planner.py` | An LLM decides whether to tell the time, roll a die, or generate a password |
 | MCP tool server | `mcp_tools/` | The tools run on a FastMCP server that the assistant starts and connects to |
-| Multi-agent system | `multi_agent/` | A manager chooses which worker acts next: research, coding, or review |
+| Multi-agent system | `multi_agent/` | A manager chooses which worker acts next, and can send code back to be revised after review |
 | Multi-step agent | `runner.py`, `loop.py` | Answers one request that may need several tools, from more than one server |
 | Multiple MCP servers | `mcp_tools/mcp_manager.py` | A tool registry sends each tool call to the server that offers it |
 | Resources and prompts | `mcp_tools/weather_server/` | The weather server also lists its cities and offers a report prompt |
@@ -118,7 +118,7 @@ Press Ctrl+C in the first terminal to stop the server.
 python -m multi_agent.main
 ```
 
-Enter a task, such as `Explain Python decorators and write a simple example`. It prints each worker the manager selects, then the research, code, and review. It uses no MCP tools, and the code it writes is never run.
+Enter a task, such as `Explain Python decorators and write a simple example`. It prints each worker the manager selects and each review status. At the end, it prints the research, code, and last review, then whether the final code was approved. It uses no MCP tools, and the code it writes is never run.
 
 ### RAG assistant
 
@@ -212,16 +212,39 @@ A request that needs two tools makes four model calls: two tool choices, `finish
 task → manager chooses → research | coding | review → output saved in the state ─┐
              ▲                                                                  │
              └──────────────────────────────────────────────────────────────────┘
-       manager chooses "finish" → the research, code, and review are printed
+       manager chooses "finish" → the outputs and a verdict are printed
+```
+
+The intended revision cycle:
+
+```text
+coding → review ── approved ──────→ finish
+  ▲         │
+  └─ needs_revision, with feedback
 ```
 
 | Worker | Receives |
 | --- | --- |
 | Research | The task |
-| Coding | The task and the research |
+| Coding | The task, the research, and the last review's feedback, if any. It doesn't receive its earlier code |
 | Review | The task and the code |
 
-The model makes the manager's decision, so the order isn't fixed. The prompt's rules are only requests: a worker may run twice or not at all. A reply that doesn't name one clear choice stops the run with an error. After 10 workers without `finish`, the manager stops and returns what it has.
+The reviewer returns structured data, so the manager doesn't have to interpret a paragraph:
+
+```json
+{"status": "needs_revision", "feedback": "Explain what needs to be changed."}
+```
+
+`status` is `approved` or `needs_revision`. A reply without a clear status counts as `needs_revision`. If there's no code yet, the review is `needs_revision` without a model call.
+
+The model makes the manager's decision, so the order isn't fixed. The prompt's rules are only requests: a worker may run twice or not at all. A reply from the manager that doesn't name one clear choice stops the run with an error.
+
+Python enforces two limits, whatever the model chooses. When either one stops the loop, the work done so far is kept.
+
+- **3 revisions:** the code can be rewritten 3 times after the first version.
+- **15 workers:** this also covers repeats that write no code, such as one review after another.
+
+The verdict at the end counts a review only if it ran after the code was last written. An approval of an earlier version doesn't count.
 
 **RAG.** Retrieval, then augmentation, then generation: embed the question, pick the document whose embedding is most similar, put that document in the prompt, and ask the model to answer only from it.
 
@@ -235,9 +258,9 @@ The model makes the manager's decision, so the order isn't fixed. The prompt's r
 │   ├── main.py           # Reads a task and prints each worker's output
 │   ├── manager.py        # Chooses the next worker until it chooses finish
 │   ├── research_agent.py # Worker: researches the task
-│   ├── coding_agent.py   # Worker: writes code from the research
+│   ├── coding_agent.py   # Worker: writes code from the research and feedback
 │   ├── reviewer_agent.py # Worker: reviews the code
-│   ├── state.py          # Each worker's output, and which workers have run
+│   ├── state.py          # Each worker's output, run history, and revision count
 │   └── llm.py            # The model call they all share
 ├── runner.py             # Multi-step agent over both MCP servers
 ├── loop.py               # Plans and runs one action at a time until finished
@@ -280,7 +303,7 @@ The tests don't call a model, so they don't need Ollama. Some start the local MC
 
 ## Limitations
 
-- **The multi-agent manager can finish too early.** With `qwen3:1.7b`, it sometimes chose `finish` after the research alone, so no code was written. A review also doesn't send the code back to be fixed.
+- **A small model doesn't follow the multi-agent manager's rules reliably.** In tests, `qwen3:1.7b` sometimes reviewed before there was any code, rewrote code without a review, or finished early. Check the verdict at the end.
 - **The assistant's planner picks one tool per message.** A request that needs two tools, like "generate a password and roll a dice", runs neither.
 - **The agent answers one question per run, with at most 5 steps.** It also rewrites tool results in its final answer, so compare anything exact, such as a password, with the printed observation.
 - **Each message waits for an extra model call.** The planner answers before the main reply, which adds a few seconds with larger models.
