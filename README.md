@@ -12,6 +12,7 @@ The code talks to Ollama through its OpenAI-compatible API, so it can also run a
 | Roles | `assistant.py` | Choose a teacher, Python expert, travel guide, motivational coach, or interviewer at startup |
 | Tools chosen by a planner | `planner.py` | An LLM decides whether to tell the time, roll a die, or generate a password |
 | MCP tool server | `mcp_tools/` | The tools run on a FastMCP server that the assistant starts and connects to |
+| Multi-agent system | `multi_agent/` | A manager chooses which worker acts next: research, coding, or review |
 | Multi-step agent | `runner.py`, `loop.py` | Answers one request that may need several tools, from more than one server |
 | Multiple MCP servers | `mcp_tools/mcp_manager.py` | A tool registry sends each tool call to the server that offers it |
 | Resources and prompts | `mcp_tools/weather_server/` | The weather server also lists its cities and offers a report prompt |
@@ -54,7 +55,7 @@ The code talks to Ollama through its OpenAI-compatible API, so it can also run a
    | --- | --- | --- |
    | `BASE_URL` | `http://localhost:11434/v1` | Ollama's OpenAI-compatible endpoint |
    | `API_KEY` | `ollama` | Ollama ignores the value, but the OpenAI client refuses to start if it's empty |
-   | `MODEL` | `qwen3:4b` | Chat model used by `assistant.py`, `runner.py`, `planner.py`, and `rag.py`. `assistant.py` and `runner.py` exit if it isn't set |
+   | `MODEL` | `qwen3:4b` | Chat model used by `assistant.py`, `runner.py`, `planner.py`, `multi_agent/`, and `rag.py`. `assistant.py`, `runner.py`, and the multi-agent system exit if it isn't set |
    | `WEATHER_SERVER_URL` | `http://127.0.0.1:8000/mcp` | Optional. Makes `runner.py` use a weather server running over HTTP. Leave it empty to start the server locally |
    | `MCP_TOKEN` | any long random text | Used only by `auth_example.py` |
 
@@ -110,6 +111,14 @@ WEATHER_SERVER_URL=http://127.0.0.1:8000/mcp python runner.py
 Press Ctrl+C in the first terminal to stop the server.
 
 **This is for learning only.** It has no authentication and no HTTPS, so it listens only on `127.0.0.1`, which other computers can't reach.
+
+### Multi-agent system
+
+```bash
+python -m multi_agent.main
+```
+
+Enter a task, such as `Explain Python decorators and write a simple example`. It prints each worker the manager selects, then the research, code, and review. It uses no MCP tools, and the code it writes is never run.
 
 ### RAG assistant
 
@@ -197,6 +206,23 @@ A request that needs two tools makes four model calls: two tool choices, `finish
 
 **Authentication.** `auth_example.py` shows a token check: it rejects a missing or wrong token, and lets nobody in if `MCP_TOKEN` isn't set. No server calls it yet. Authorization, which limits what each client may do, isn't built.
 
+**Multi-agent.** A manager coordinates three workers. Each worker is one model call with its own prompt.
+
+```text
+task → manager chooses → research | coding | review → output saved in the state ─┐
+             ▲                                                                  │
+             └──────────────────────────────────────────────────────────────────┘
+       manager chooses "finish" → the research, code, and review are printed
+```
+
+| Worker | Receives |
+| --- | --- |
+| Research | The task |
+| Coding | The task and the research |
+| Review | The task and the code |
+
+The model makes the manager's decision, so the order isn't fixed. The prompt's rules are only requests: a worker may run twice or not at all. A reply that doesn't name one clear choice stops the run with an error. After 10 workers without `finish`, the manager stops and returns what it has.
+
 **RAG.** Retrieval, then augmentation, then generation: embed the question, pick the document whose embedding is most similar, put that document in the prompt, and ask the model to answer only from it.
 
 ## Project structure
@@ -205,6 +231,14 @@ A request that needs two tools makes four model calls: two tool choices, `finish
 .
 ├── assistant.py          # Main assistant: roles, memory, file commands, tools
 ├── planner.py            # LLM planners: one tool for assistant.py, or the next action and its arguments
+├── multi_agent/
+│   ├── main.py           # Reads a task and prints each worker's output
+│   ├── manager.py        # Chooses the next worker until it chooses finish
+│   ├── research_agent.py # Worker: researches the task
+│   ├── coding_agent.py   # Worker: writes code from the research
+│   ├── reviewer_agent.py # Worker: reviews the code
+│   ├── state.py          # Each worker's output, and which workers have run
+│   └── llm.py            # The model call they all share
 ├── runner.py             # Multi-step agent over both MCP servers
 ├── loop.py               # Plans and runs one action at a time until finished
 ├── state.py              # What the agent has done for the current request
@@ -246,6 +280,7 @@ The tests don't call a model, so they don't need Ollama. Some start the local MC
 
 ## Limitations
 
+- **The multi-agent manager can finish too early.** With `qwen3:1.7b`, it sometimes chose `finish` after the research alone, so no code was written. A review also doesn't send the code back to be fixed.
 - **The assistant's planner picks one tool per message.** A request that needs two tools, like "generate a password and roll a dice", runs neither.
 - **The agent answers one question per run, with at most 5 steps.** It also rewrites tool results in its final answer, so compare anything exact, such as a password, with the printed observation.
 - **Each message waits for an extra model call.** The planner answers before the main reply, which adds a few seconds with larger models.
