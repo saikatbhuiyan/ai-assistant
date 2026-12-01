@@ -6,6 +6,7 @@ import os
 from tools.tools import read_text_file
 from planner import choose_tool
 
+from mcp_tools import TIME_SERVER
 from mcp_tools.mcp_client import connect, disconnect, discover_tools, execute_tool
 
 # Load configuration
@@ -63,7 +64,7 @@ file_prompts = {
 async def main():
 
     # Start the MCP server and ask which tools it offers
-    mcp_client = await connect()
+    mcp_client = await connect(TIME_SERVER)
 
     try:
         # The planner chooses from these, so new server tools need no code changes
