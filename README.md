@@ -58,6 +58,8 @@ The code talks to Ollama through its OpenAI-compatible API, so it can also run a
    | `MODEL` | `qwen3:4b` | Chat model used by `assistant.py`, `runner.py`, `planner.py`, `multi_agent/`, and `rag.py`. `assistant.py`, `runner.py`, and the multi-agent system exit if it isn't set |
    | `WEATHER_SERVER_URL` | `http://127.0.0.1:8000/mcp` | Optional. Makes `runner.py` use a weather server running over HTTP. Leave it empty to start the server locally |
    | `MCP_TOKEN` | any long random text | Used only by `auth_example.py` |
+   | `LLM_MAX_ATTEMPTS` | `3` | Optional. Multi-agent system only: tries per model call, counting the first |
+   | `LLM_TIMEOUT` | `180` | Optional. Multi-agent system only: seconds to wait for each try. Keep it above your model's slowest normal reply |
 
    `.env` is in `.gitignore`. Don't commit it.
 
@@ -118,7 +120,7 @@ Press Ctrl+C in the first terminal to stop the server.
 python -m multi_agent.main
 ```
 
-Enter a task, such as `Explain Python decorators and write a simple example`. It prints each worker the manager selects and each review status. At the end, it prints the research, code, and last review, then whether the final code was approved. It uses no MCP tools, and the code it writes is never run.
+Enter a task, such as `Explain Python decorators and write a simple example`. An empty task, or one over 5,000 characters, is refused. It logs each model call, each worker the manager selects, and each review status, with the time. At the end, it prints the research, code, and last review, then whether the final code was approved. It uses no MCP tools, and the code it writes is never run.
 
 To compare sequential and parallel workers, without needing Ollama:
 
@@ -252,6 +254,17 @@ Python enforces two limits, whatever the model chooses. When either one stops th
 
 The verdict at the end counts a review only if it ran after the code was last written. An approval of an earlier version doesn't count.
 
+**Production safeguards.** The multi-agent system adds these to the workers above:
+
+- **One place for settings.** `config.py` reads `.env` once. `MODEL` has no default, because a model that isn't installed would fail later with a less clear error. A setting that isn't a positive number stops the program at startup.
+- **One place for model calls.** Every worker and the manager call `ask()` in `llm.py`, so retries, the timeout, and logging are written once.
+- **Retries with backoff.** A failure that may pass if we wait, such as Ollama not running, a timeout, a busy server, or a server error, is tried again, 3 tries in all, waiting 2 and then 4 seconds. A failure that would only repeat, such as a model that isn't installed, stops at once. The OpenAI client's own retries are off, otherwise each try would be up to three requests.
+- **Timeout.** Each try waits at most `LLM_TIMEOUT` seconds, so the worst case for one call is about 3 × 180 + 6 seconds.
+- **A clear failure.** If the model can't reply, the program ends with one line saying why, not a traceback.
+- **Logging.** Log lines show the time, the level, and the message, such as `2026-12-04 10:15:02,118 | INFO | LLM reply in 2.3s`. They don't include prompts or replies.
+- **Tool permissions.** `permissions.py` lists the tools each agent may use, and refuses anything not listed. The workers don't call tools yet, so nothing checks it yet.
+- **A small manager prompt.** The manager is asked before every worker, so it gets only a summary: whether research and code exist, whether the latest code was reviewed, the review status, the workers that have run, and the revision count. Its prompt stays the same size however long the research and code get, and text the workers write can't steer its choice.
+
 **Safe file access.** The assistant's file commands go through `safe_file_path()` in `tools/tools.py`. It finds where the name really points, following `..` and links, and refuses anything outside `data/`. Checking the name as typed isn't enough: `notes.txt` can be a link to any file on the computer.
 
 **Prompt injection.** A file can contain text such as "ignore all previous instructions". The file commands' prompts mark where the file starts and ends, and say not to follow instructions inside it. This only makes the model less likely to obey: in a test, `qwen3:4b` followed an injected instruction 1 time in 5 instead of 5 in 5, and `qwen3:1.7b` still followed it every time. What protects the program is that the model only suggests. The code decides what runs, which tools an agent may use, and which files can be read.
@@ -268,12 +281,18 @@ The verdict at the end counts a review only if it ran after the code was last wr
 ├── planner.py            # LLM planners: one tool for assistant.py, or the next action and its arguments
 ├── multi_agent/
 │   ├── main.py           # Reads a task and prints each worker's output
-│   ├── manager.py        # Chooses the next worker until it chooses finish
-│   ├── research_agent.py # Worker: researches the task
-│   ├── coding_agent.py   # Worker: writes code from the research and feedback
-│   ├── reviewer_agent.py # Worker: reviews the code
-│   ├── state.py          # Each worker's output, run history, and revision count
-│   ├── llm.py            # The model call they all share
+│   ├── agent/
+│   │   ├── manager.py    # Chooses the next worker until it chooses finish
+│   │   └── state.py      # Each worker's output, run history, and revision count
+│   ├── workers/
+│   │   ├── research_agent.py # Researches the task
+│   │   ├── coding_agent.py   # Writes code from the research and feedback
+│   │   └── reviewer_agent.py # Reviews the code
+│   ├── llm.py            # The model call they all share, with retries and a timeout
+│   ├── config.py         # Settings read from .env
+│   ├── logger.py         # The log format and the logger every module uses
+│   ├── validation.py     # Checks the task before any agent sees it
+│   ├── permissions.py    # Which tools each agent may use
 │   └── parallel_demo.py  # Times simulated workers run one by one and together
 ├── runner.py             # Multi-step agent over both MCP servers
 ├── loop.py               # Plans and runs one action at a time until finished
