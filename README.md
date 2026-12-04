@@ -63,7 +63,7 @@ The code talks to Ollama through its OpenAI-compatible API, so it can also run a
 
 ## Usage
 
-Run every command from the project folder, because `assistant.py` reads files from `data/` relative to the current directory.
+Run every command from the project folder. `python -m` finds a package, such as `multi_agent`, only in the current folder.
 
 ### Assistant
 
@@ -82,7 +82,7 @@ Pick a role (1–5), or press any other key for a general assistant. Then type:
 | `ask project.txt Who worked on the project?` | Answers from `data/project.txt` only, or says it couldn't find the answer |
 | `quit` | Exits |
 
-File commands read only `.txt` files placed directly inside `data/`, and they don't add anything to the conversation history.
+File commands read only `.txt` files inside `data/`, and they don't add anything to the conversation history. A name that leads outside it, such as `../requirements.txt`, an absolute path, or a link to a file elsewhere, is refused.
 
 ### Agent
 
@@ -252,6 +252,10 @@ Python enforces two limits, whatever the model chooses. When either one stops th
 
 The verdict at the end counts a review only if it ran after the code was last written. An approval of an earlier version doesn't count.
 
+**Safe file access.** The assistant's file commands go through `safe_file_path()` in `tools/tools.py`. It finds where the name really points, following `..` and links, and refuses anything outside `data/`. Checking the name as typed isn't enough: `notes.txt` can be a link to any file on the computer.
+
+**Prompt injection.** A file can contain text such as "ignore all previous instructions". The file commands' prompts mark where the file starts and ends, and say not to follow instructions inside it. This only makes the model less likely to obey: in a test, `qwen3:4b` followed an injected instruction 1 time in 5 instead of 5 in 5, and `qwen3:1.7b` still followed it every time. What protects the program is that the model only suggests. The code decides what runs, which tools an agent may use, and which files can be read.
+
 **Sequential and parallel.** The three workers above run one after another, because each needs the result before it. Independent workers can run together with `asyncio.gather`: the work fans out to all of them, then their results fan back in. `parallel_demo.py` imitates three workers by sleeping for 3, 2, and 4 seconds. One at a time, they take about 9 seconds, the sum. Together, they take about 4, the longest. The manager doesn't run workers in parallel.
 
 **RAG.** Retrieval, then augmentation, then generation: embed the question, pick the document whose embedding is most similar, put that document in the prompt, and ask the model to answer only from it.
@@ -287,7 +291,7 @@ The verdict at the end counts a review only if it ran after the code was last wr
 │   ├── mcp_client.py     # Connects to a server, lists its tools, and runs them
 │   └── mcp_manager.py    # Tool registry across several servers
 ├── tools/
-│   ├── tools.py          # Time, dice, password, and file-reading functions
+│   ├── tools.py          # Time, dice, password, and file-reading functions, and the data/ folder check
 │   └── tool_manager.py   # Earlier, non-MCP way of running tools; still tested
 ├── rag.py                # RAG assistant over knowledge/
 ├── retriever.py          # Loads knowledge documents; keyword retriever
