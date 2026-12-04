@@ -2,6 +2,7 @@ import json
 import re
 
 from multi_agent.llm import ask
+from multi_agent.logger import logger
 
 STATUSES = ("approved", "needs_revision")
 
@@ -21,7 +22,7 @@ def parse_review(reply) -> dict:
         status = None
 
     if status not in STATUSES:
-        print("The review had no clear status, so it counts as needs_revision")
+        logger.warning("The review had no clear status, so it counts as needs_revision")
         return {"status": "needs_revision", "feedback": reply}
 
     feedback = result.get("feedback") or ""

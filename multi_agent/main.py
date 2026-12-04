@@ -1,8 +1,9 @@
-import os
-
-# Importing the manager also loads .env
-from multi_agent.manager import run_manager
-from multi_agent.state import latest_code_reviewed
+from multi_agent.config import MODEL
+from multi_agent.llm import LLMError
+from multi_agent.logger import setup_logging
+from multi_agent.agent.manager import run_manager
+from multi_agent.agent.state import latest_code_reviewed
+from multi_agent.validation import validate_task
 
 
 def verdict(state) -> str:
@@ -39,19 +40,24 @@ def format_review(state) -> str:
 
 def main():
 
-    if not os.getenv("MODEL"):
+    if not MODEL:
         raise SystemExit("Set MODEL in the .env file, for example MODEL=qwen3:4b")
+
+    setup_logging()
 
     print("=" * 50)
     print("    Intelligent Multi-Agent System")
     print("=" * 50)
 
-    task = input("\nEnter your task: ").strip()
+    try:
+        task = validate_task(input("\nEnter your task: "))
+    except ValueError as error:
+        raise SystemExit(f"Invalid task: {error}")
 
-    if not task:
-        return
-
-    state = run_manager(task)
+    try:
+        state = run_manager(task)
+    except LLMError as error:
+        raise SystemExit(f"The agents could not get a reply from the model. {error}")
 
     for title, text in [
         ("Research", state["research"]),

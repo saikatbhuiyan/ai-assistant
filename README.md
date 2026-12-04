@@ -58,12 +58,14 @@ The code talks to Ollama through its OpenAI-compatible API, so it can also run a
    | `MODEL` | `qwen3:4b` | Chat model used by `assistant.py`, `runner.py`, `planner.py`, `multi_agent/`, and `rag.py`. `assistant.py`, `runner.py`, and the multi-agent system exit if it isn't set |
    | `WEATHER_SERVER_URL` | `http://127.0.0.1:8000/mcp` | Optional. Makes `runner.py` use a weather server running over HTTP. Leave it empty to start the server locally |
    | `MCP_TOKEN` | any long random text | Used only by `auth_example.py` |
+   | `LLM_MAX_ATTEMPTS` | `3` | Optional. Multi-agent system only: tries per model call, counting the first |
+   | `LLM_TIMEOUT` | `180` | Optional. Multi-agent system only: seconds to wait for each try. Keep it above your model's slowest normal reply |
 
    `.env` is in `.gitignore`. Don't commit it.
 
 ## Usage
 
-Run every command from the project folder, because `assistant.py` reads files from `data/` relative to the current directory.
+Run every command from the project folder. `python -m` finds a package, such as `multi_agent`, only in the current folder.
 
 ### Assistant
 
@@ -82,7 +84,7 @@ Pick a role (1–5), or press any other key for a general assistant. Then type:
 | `ask project.txt Who worked on the project?` | Answers from `data/project.txt` only, or says it couldn't find the answer |
 | `quit` | Exits |
 
-File commands read only `.txt` files placed directly inside `data/`, and they don't add anything to the conversation history.
+File commands read only `.txt` files inside `data/`, and they don't add anything to the conversation history. A name that leads outside it, such as `../requirements.txt`, an absolute path, or a link to a file elsewhere, is refused.
 
 ### Agent
 
@@ -118,7 +120,7 @@ Press Ctrl+C in the first terminal to stop the server.
 python -m multi_agent.main
 ```
 
-Enter a task, such as `Explain Python decorators and write a simple example`. It prints each worker the manager selects and each review status. At the end, it prints the research, code, and last review, then whether the final code was approved. It uses no MCP tools, and the code it writes is never run.
+Enter a task, such as `Explain Python decorators and write a simple example`. An empty task, or one over 5,000 characters, is refused. It logs each model call, each worker the manager selects, and each review status, with the time. At the end, it prints the research, code, and last review, then whether the final code was approved. It uses no MCP tools, and the code it writes is never run.
 
 To compare sequential and parallel workers, without needing Ollama:
 
@@ -252,6 +254,21 @@ Python enforces two limits, whatever the model chooses. When either one stops th
 
 The verdict at the end counts a review only if it ran after the code was last written. An approval of an earlier version doesn't count.
 
+**Production safeguards.** The multi-agent system adds these to the workers above:
+
+- **One place for settings.** `config.py` reads `.env` once. `MODEL` has no default, because a model that isn't installed would fail later with a less clear error. A setting that isn't a positive number stops the program at startup.
+- **One place for model calls.** Every worker and the manager call `ask()` in `llm.py`, so retries, the timeout, and logging are written once.
+- **Retries with backoff.** A failure that may pass if we wait, such as Ollama not running, a timeout, a busy server, or a server error, is tried again, 3 tries in all, waiting 2 and then 4 seconds. A failure that would only repeat, such as a model that isn't installed, stops at once. The OpenAI client's own retries are off, otherwise each try would be up to three requests.
+- **Timeout.** Each try waits at most `LLM_TIMEOUT` seconds, so the worst case for one call is about 3 × 180 + 6 seconds.
+- **A clear failure.** If the model can't reply, the program ends with one line saying why, not a traceback.
+- **Logging.** Log lines show the time, the level, and the message, such as `2026-12-04 10:15:02,118 | INFO | LLM reply in 2.3s`. They don't include prompts or replies.
+- **Tool permissions.** `permissions.py` lists the tools each agent may use, and refuses anything not listed. The workers don't call tools yet, so nothing checks it yet.
+- **A small manager prompt.** The manager is asked before every worker, so it gets only a summary: whether research and code exist, whether the latest code was reviewed, the review status, the workers that have run, and the revision count. Its prompt stays the same size however long the research and code get, and text the workers write can't steer its choice.
+
+**Safe file access.** The assistant's file commands go through `safe_file_path()` in `tools/tools.py`. It finds where the name really points, following `..` and links, and refuses anything outside `data/`. Checking the name as typed isn't enough: `notes.txt` can be a link to any file on the computer.
+
+**Prompt injection.** A file can contain text such as "ignore all previous instructions". The file commands' prompts mark where the file starts and ends, and say not to follow instructions inside it. This only makes the model less likely to obey: in a test, `qwen3:4b` followed an injected instruction 1 time in 5 instead of 5 in 5, and `qwen3:1.7b` still followed it every time. What protects the program is that the model only suggests. The code decides what runs, which tools an agent may use, and which files can be read.
+
 **Sequential and parallel.** The three workers above run one after another, because each needs the result before it. Independent workers can run together with `asyncio.gather`: the work fans out to all of them, then their results fan back in. `parallel_demo.py` imitates three workers by sleeping for 3, 2, and 4 seconds. One at a time, they take about 9 seconds, the sum. Together, they take about 4, the longest. The manager doesn't run workers in parallel.
 
 **RAG.** Retrieval, then augmentation, then generation: embed the question, pick the document whose embedding is most similar, put that document in the prompt, and ask the model to answer only from it.
@@ -264,12 +281,18 @@ The verdict at the end counts a review only if it ran after the code was last wr
 ├── planner.py            # LLM planners: one tool for assistant.py, or the next action and its arguments
 ├── multi_agent/
 │   ├── main.py           # Reads a task and prints each worker's output
-│   ├── manager.py        # Chooses the next worker until it chooses finish
-│   ├── research_agent.py # Worker: researches the task
-│   ├── coding_agent.py   # Worker: writes code from the research and feedback
-│   ├── reviewer_agent.py # Worker: reviews the code
-│   ├── state.py          # Each worker's output, run history, and revision count
-│   ├── llm.py            # The model call they all share
+│   ├── agent/
+│   │   ├── manager.py    # Chooses the next worker until it chooses finish
+│   │   └── state.py      # Each worker's output, run history, and revision count
+│   ├── workers/
+│   │   ├── research_agent.py # Researches the task
+│   │   ├── coding_agent.py   # Writes code from the research and feedback
+│   │   └── reviewer_agent.py # Reviews the code
+│   ├── llm.py            # The model call they all share, with retries and a timeout
+│   ├── config.py         # Settings read from .env
+│   ├── logger.py         # The log format and the logger every module uses
+│   ├── validation.py     # Checks the task before any agent sees it
+│   ├── permissions.py    # Which tools each agent may use
 │   └── parallel_demo.py  # Times simulated workers run one by one and together
 ├── runner.py             # Multi-step agent over both MCP servers
 ├── loop.py               # Plans and runs one action at a time until finished
@@ -287,7 +310,7 @@ The verdict at the end counts a review only if it ran after the code was last wr
 │   ├── mcp_client.py     # Connects to a server, lists its tools, and runs them
 │   └── mcp_manager.py    # Tool registry across several servers
 ├── tools/
-│   ├── tools.py          # Time, dice, password, and file-reading functions
+│   ├── tools.py          # Time, dice, password, and file-reading functions, and the data/ folder check
 │   └── tool_manager.py   # Earlier, non-MCP way of running tools; still tested
 ├── rag.py                # RAG assistant over knowledge/
 ├── retriever.py          # Loads knowledge documents; keyword retriever

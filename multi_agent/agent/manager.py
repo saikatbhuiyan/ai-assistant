@@ -1,10 +1,11 @@
 import re
 
-from multi_agent.coding_agent import write_code
+from multi_agent.workers.coding_agent import write_code
 from multi_agent.llm import ask
-from multi_agent.research_agent import research
-from multi_agent.reviewer_agent import review
-from multi_agent.state import create_state, latest_code_reviewed
+from multi_agent.logger import logger
+from multi_agent.workers.research_agent import research
+from multi_agent.workers.reviewer_agent import review
+from multi_agent.agent.state import create_state, latest_code_reviewed
 
 CHOICES = ("research", "coding", "review", "finish")
 
@@ -42,6 +43,27 @@ def parse_choice(reply) -> str:
     raise ValueError(f"Unknown worker: {reply!r}")
 
 
+def build_manager_context(state) -> dict:
+    """
+    What the manager needs to choose the next worker: which outputs exist, not
+    the outputs themselves.
+
+    The research and code can be thousands of characters, and the manager is
+    asked before every worker, so sending them would make each choice slower.
+    It also keeps text written by the workers out of the manager's decision.
+    """
+    review = state["review"]
+
+    return {
+        "research_available": bool(state["research"]),
+        "code_available": bool(state["code"]),
+        "latest_code_reviewed": latest_code_reviewed(state),
+        "review_status": review["status"] if review else "none",
+        "history": state["history"],
+        "revision_count": state["revision_count"],
+    }
+
+
 def choose_worker(state) -> str:
     """
     Asks the model which worker should act next.
@@ -49,6 +71,8 @@ def choose_worker(state) -> str:
     Returns:
         str: "research", "coding", "review" or "finish".
     """
+    context = build_manager_context(state)
+
     reply = ask(f"""
 You are the manager agent.
 
@@ -57,26 +81,13 @@ Your job is to decide which worker should act next.
 Original task:
 {state["task"]}
 
-Research output:
-{state["research"]}
-
-Code output:
-{state["code"]}
-
-Review output:
-{state["review"]}
-
-Has the latest code been reviewed:
-{"yes" if latest_code_reviewed(state) else "no"}
-
-Workers that have already run:
-{state["history"]}
-
-Revision count:
-{state["revision_count"]}
-
-Maximum revisions:
-{MAX_REVISIONS}
+Research available: {"yes" if context["research_available"] else "no"}
+Code available: {"yes" if context["code_available"] else "no"}
+Latest code reviewed: {"yes" if context["latest_code_reviewed"] else "no"}
+Review status: {context["review_status"]}
+Workers that have already run: {context["history"]}
+Revision count: {context["revision_count"]}
+Maximum revisions: {MAX_REVISIONS}
 
 Available workers:
 - research
@@ -119,7 +130,7 @@ def run_manager(task, max_steps=MAX_STEPS):
 
     for _ in range(max_steps):
         worker = choose_worker(state)
-        print("Manager selected:", worker)
+        logger.info(f"Manager selected: {worker}")
 
         if worker == "research":
             state["research"] = research(state["task"])
@@ -128,7 +139,7 @@ def run_manager(task, max_steps=MAX_STEPS):
             # manager to respect the limit, but only this check guarantees it
             if state["code"]:
                 if state["revision_count"] >= MAX_REVISIONS:
-                    print(f"Maximum revisions ({MAX_REVISIONS}) reached.")
+                    logger.warning(f"Maximum revisions ({MAX_REVISIONS}) reached.")
                     return state
                 state["revision_count"] += 1
 
@@ -139,11 +150,13 @@ def run_manager(task, max_steps=MAX_STEPS):
             state["code"] = write_code(state["task"], state["research"], feedback)
         elif worker == "review":
             state["review"] = review(state["task"], state["code"])
-            print("Review status:", state["review"]["status"])
+            logger.info(f"Review status: {state['review']['status']}")
         else:
             return state
 
         state["history"].append(worker)
 
-    print(f"Manager stopped after {max_steps} workers without choosing finish.")
+    logger.warning(
+        f"Manager stopped after {max_steps} workers without choosing finish."
+    )
     return state
