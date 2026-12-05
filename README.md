@@ -14,6 +14,7 @@ The code talks to Ollama through its OpenAI-compatible API, so it can also run a
 | MCP tool server | `mcp_tools/` | The tools run on a FastMCP server that the assistant starts and connects to |
 | Multi-agent system | `multi_agent/` | A manager chooses which worker acts next, and can send code back to be revised after review |
 | Multi-step agent | `runner.py`, `loop.py` | Answers one request that may need several tools, from more than one server |
+| LangGraph agent | `graph_agent/` | The multi-step agent rebuilt as a LangGraph graph, asking you to approve each tool |
 | Multiple MCP servers | `mcp_tools/mcp_manager.py` | A tool registry sends each tool call to the server that offers it |
 | Resources and prompts | `mcp_tools/weather_server/` | The weather server also lists its cities and offers a report prompt |
 | Remote MCP | `mcp_tools/weather_server/` | The weather server can also run over HTTP |
@@ -113,6 +114,14 @@ WEATHER_SERVER_URL=http://127.0.0.1:8000/mcp python runner.py
 Press Ctrl+C in the first terminal to stop the server.
 
 **This is for learning only.** It has no authentication and no HTTPS, so it listens only on `127.0.0.1`, which other computers can't reach.
+
+### LangGraph agent
+
+```bash
+python -m graph_agent.main
+```
+
+The multi-step agent, rebuilt with LangGraph. It behaves like `python runner.py`, except that it asks before running each tool: type `yes` or `y` to run it. Anything else, including an empty reply, refuses it, and the agent then answers with what it has, saying what wasn't done. It prints each action the planner selects, what the tool returned, and the answer, then the final state, which holds every action and observation.
 
 ### Multi-agent system
 
@@ -214,6 +223,40 @@ A request that needs two tools makes four model calls: two tool choices, `finish
 
 **Authentication.** `auth_example.py` shows a token check: it rejects a missing or wrong token, and lets nobody in if `MCP_TOKEN` isn't set. No server calls it yet. Authorization, which limits what each client may do, isn't built.
 
+**LangGraph.** LangGraph describes a workflow as a graph, and it maps onto the agent loop like this:
+
+| Agent loop | LangGraph |
+| --- | --- |
+| The state dictionary | The graph's state, described by `AgentState` in `graph_agent/state.py` |
+| A function such as `planner` | A node: it receives the state and returns the keys it changes |
+| Calling one function after another | An edge, such as `START → planner` |
+| `while` and `break` | A cycle, and the `END` node |
+
+The agent loop becomes this graph:
+
+```text
+START → planner ──finish──────────────────→ answer → END
+          ▲  │                                ▲
+          │  └──tool──→ approval ──rejected───┤
+          │                │                  │
+          │             approved              │
+          │                ▼                  │
+          └── continue ── tool ── step limit ─┘
+```
+
+- **Nodes** do the work. `planner` chooses the next action, `tool` runs it and records the observation, and `answer` writes the reply. Each returns only the state keys it changes.
+- **Conditional edges** choose the next node. `route_after_planner` and `route_after_tool` only read the state: the planner makes the decision, and they turn it into a route. The planner's choice is kept in the state's `action` key, which the loop kept in a variable.
+- **Things a node needs that aren't in the state** are given to `build_graph()`. The planner needs the tools and the tool node needs the tool registry, so `create_planner_node(tools)` and `create_tool_node(tool_registry)` keep them and return nodes that take only the state.
+- **Human in the loop.** `approval_node` calls `interrupt()`, which saves the state and pauses the run with the action to approve. `run_graph()` asks you, then resumes with `Command(resume=reply)`. A request that needs two tools pauses twice, so it keeps resuming until the graph ends. On resume, the paused node runs again from the top, so nothing in it comes before `interrupt()`.
+- **Checkpointing.** A paused run needs its state saved, so the graph is compiled with a checkpointer. `InMemorySaver` keeps it in memory, so it's lost when the program exits. Each run has its own `thread_id`, so two runs paused at the same time each resume their own state.
+- `run_graph()` uses `await graph.ainvoke(...)`, not `invoke`, because the tool node awaits the MCP servers.
+
+It keeps the loop's rules: a tool error becomes an observation, an unusable planner reply is asked for again and uses up a step, and after 5 tools the answer says it may be incomplete and `finished` stays `False`. A test runs the loop and the graph, approving every tool, through the same scenarios and checks that they end in the same state.
+
+A refused tool ends the run. It's recorded as an observation, so the answer can say what wasn't done, and `finished` stays `False`. Every tool needs approval, even the harmless ones here, such as the time.
+
+The folder is called `graph_agent/`, not `langgraph/`, for the same reason as `mcp_tools/`: a local `langgraph` folder would hide the installed package.
+
 **Multi-agent.** A manager coordinates three workers. Each worker is one model call with its own prompt.
 
 ```text
@@ -294,6 +337,10 @@ The verdict at the end counts a review only if it ran after the code was last wr
 │   ├── validation.py     # Checks the task before any agent sees it
 │   ├── permissions.py    # Which tools each agent may use
 │   └── parallel_demo.py  # Times simulated workers run one by one and together
+├── graph_agent/
+│   ├── main.py           # Lists the tools, runs the graph for one request, prints the final state
+│   ├── graph.py          # The nodes, the routes, the graph, and run_graph(), which asks for approval
+│   └── state.py          # AgentState: the state's keys and their types, and the starting state
 ├── runner.py             # Multi-step agent over both MCP servers
 ├── loop.py               # Plans and runs one action at a time until finished
 ├── state.py              # What the agent has done for the current request
@@ -350,6 +397,7 @@ The tests don't call a model, so they don't need Ollama. Some start the local MC
 | `python-dotenv` | Loading settings from `.env` |
 | `numpy` | Cosine similarity |
 | `fastmcp` | The MCP tool servers and the client that connects to them |
+| `langgraph` | The graph version of the agent in `graph_agent/` |
 
 ## Naming note
 
