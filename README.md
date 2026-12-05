@@ -15,6 +15,7 @@ The code talks to Ollama through its OpenAI-compatible API, so it can also run a
 | Multi-agent system | `multi_agent/` | A manager chooses which worker acts next, and can send code back to be revised after review |
 | Multi-step agent | `runner.py`, `loop.py` | Answers one request that may need several tools, from more than one server |
 | LangGraph agent | `graph_agent/` | The multi-step agent rebuilt as a LangGraph graph, asking you to approve each tool |
+| CrewAI crew | `crew_agent/` | The research, coding, and review workflow written with CrewAI, with a manager, memory, and the MCP time server |
 | Multiple MCP servers | `mcp_tools/mcp_manager.py` | A tool registry sends each tool call to the server that offers it |
 | Resources and prompts | `mcp_tools/weather_server/` | The weather server also lists its cities and offers a report prompt |
 | Remote MCP | `mcp_tools/weather_server/` | The weather server can also run over HTTP |
@@ -25,6 +26,7 @@ The code talks to Ollama through its OpenAI-compatible API, so it can also run a
 ## Requirements
 
 - **Python 3.14.** The project was developed and tested on 3.14.
+- **Python 3.10 to 3.13**, only for the CrewAI crew. Tested on 3.13.
 - **Ollama**, running locally, with:
   - a chat model, for example `qwen3:4b`
   - the embedding model `nomic-embed-text`, needed only for `rag.py`
@@ -59,6 +61,8 @@ The code talks to Ollama through its OpenAI-compatible API, so it can also run a
    | `MODEL` | `qwen3:4b` | Chat model used by `assistant.py`, `runner.py`, `planner.py`, `multi_agent/`, and `rag.py`. `assistant.py`, `runner.py`, and the multi-agent system exit if it isn't set |
    | `WEATHER_SERVER_URL` | `http://127.0.0.1:8000/mcp` | Optional. Makes `runner.py` use a weather server running over HTTP. Leave it empty to start the server locally |
    | `MCP_TOKEN` | any long random text | Used only by `auth_example.py` |
+   | `MANAGER_MODEL` | `qwen3:4b` | Optional. CrewAI crew only: the manager's model, if not `MODEL`. `qwen3:1.7b` is too small for it |
+   | `REASONING_EFFORT` | `none` | Optional. CrewAI crew only. `none`, the default, turns Qwen3's thinking off. Leave it empty for a model that doesn't accept the setting |
    | `LLM_MAX_ATTEMPTS` | `3` | Optional. Multi-agent system only: tries per model call, counting the first |
    | `LLM_TIMEOUT` | `180` | Optional. Multi-agent system only: seconds to wait for each try. Keep it above your model's slowest normal reply |
 
@@ -136,6 +140,28 @@ To compare sequential and parallel workers, without needing Ollama:
 ```bash
 python -m multi_agent.parallel_demo
 ```
+
+### CrewAI crew
+
+CrewAI needs Python 3.10 to 3.13 and `openai` below 3, so it can't share `.venv`. It has its own environment, `.venv-crew`, made with an older Python. `.venv` is still needed: the crew's tool runs the MCP time server with it.
+
+```bash
+python3.13 -m venv .venv-crew
+.venv-crew/bin/pip install -r requirements-crew.txt
+.venv-crew/bin/python -m crew_agent.main
+```
+
+Don't run `pip install crewai` in `.venv`. On Python 3.14, pip finds no recent version that allows it and installs 0.11.2, from before the limit was added, instead of failing.
+
+The crew has a fixed job: research autonomous AI agents, write a Python example of an agent loop, and review it. A manager hands each task to a worker. Then a second crew is asked for a name that only the first crew was told, to show memory. It prints each task, the agent working on it, its tool calls, and its answer, then the review and the memory crew's answer.
+
+It uses `MODEL`, `BASE_URL`, and `API_KEY` from `.env`, and `MANAGER_MODEL` for the manager. With `qwen3:1.7b` as the manager, runs often stop with "The provider returned no content", so use a larger one:
+
+```bash
+MODEL=qwen3:1.7b MANAGER_MODEL=qwen3:4b .venv-crew/bin/python -m crew_agent.main
+```
+
+That takes about 4 minutes. Memory is kept in `.crew-memory/` between runs. Delete it to start afresh.
 
 ### RAG assistant
 
@@ -314,6 +340,27 @@ The verdict at the end counts a review only if it ran after the code was last wr
 
 **Sequential and parallel.** The three workers above run one after another, because each needs the result before it. Independent workers can run together with `asyncio.gather`: the work fans out to all of them, then their results fan back in. `parallel_demo.py` imitates three workers by sleeping for 3, 2, and 4 seconds. One at a time, they take about 9 seconds, the sum. Together, they take about 4, the longest. The manager doesn't run workers in parallel.
 
+**CrewAI.** The Day 14 multi-agent workflow, described instead of programmed:
+
+| CrewAI | Answers | In `crew_agent/` |
+| --- | --- | --- |
+| Agent | Who does the work | `agents.py`: a researcher, a Python developer, and a code reviewer, each with a role, goal, and backstory |
+| Task | What work is done | `tasks.py`: each task has a description, an expected output, and the tasks whose results it receives (`context`). Only the memory crew's task names its agent |
+| Crew | Who works together | `crew.py`: the agents and tasks |
+| Process | How the work flows | `Process.hierarchical`: a manager hands each task to a worker |
+
+`crew.kickoff()` runs it. There's no manager loop to write, so unlike `multi_agent/`, the code is never sent back for revision.
+
+- **The manager.** With `Process.hierarchical` and a `manager_llm`, CrewAI creates a manager agent. It still runs the tasks in the order listed, but for each one it chooses a worker and hands over the work, or does it itself. A task that names an agent can only be handed to that agent, so the crew's tasks name none. `Process.sequential`, which this crew used first, runs each task with its named agent.
+- **Memory.** Both crews share one `Memory`. After each task, the model picks out what's worth keeping, and `embeddings.py` turns it into vectors with `nomic-embed-text` through `BASE_URL`. Agents get `search_memory` and `save_to_memory` tools. It's one shared `Memory`, not `memory=True` on each crew: that files each agent's memories under its role, and an agent searches only its own, so the memory crew's researcher couldn't see what the first crew's manager saved. `Memory` also needs its model and embedder set: without them, it uses OpenAI's hosted services.
+- **How reliable it is.** In 3 runs with `qwen3:1.7b` workers and a `qwen3:4b` manager, all 3 finished. The memory crew named the person in 1, and the time tool was used in none, because the manager did the research itself or the researcher skipped it. Tested alone, saving and recalling the name worked in 6 of 6 trials, and with empty memory the memory crew found nothing, so it doesn't guess. What fails is what the models choose: in one run, the only memory with the name was "Nadia Rahman", which ranked 20th of 20 for the question.
+- **Thinking off.** Qwen3 models think before they answer. With tools to choose from, `qwen3:1.7b` often stopped after thinking without an answer or a tool call, and CrewAI ends the run on an empty reply after one retry. On the manager's first request, that happened 6 times in 10, and none with `REASONING_EFFORT=none`. Even then, after a worker's answer, `qwen3:1.7b` replied empty 7 times in 10, and `qwen3:4b` never did. Hence `MANAGER_MODEL`.
+
+- **The MCP tool.** CrewAI agents use CrewAI tools, so `mcp_adapter.py` turns the MCP time server's `get_current_time` into one, `mcp_current_time`. Giving the researcher the tool only makes it available. The research task's description is what asks for it. The adapter starts the server, makes the call, and stops it again each time, about 1 second.
+- **Two environments, one server.** `mcp_tools/mcp_client.py` can't be used here: fastmcp 4 needs the MCP SDK 2, and CrewAI needs the MCP SDK 1. MCP is a protocol, so the two sides don't have to share an environment. The server runs unchanged with `.venv`, and the adapter uses the MCP SDK 1 that CrewAI installs.
+- **A limit on tool calls.** A small model sometimes asks for the same tool several times in one reply, and CrewAI runs each one. In one test run, the researcher started the server 1,450 times, over 8 minutes. CrewAI's `max_iter` limits replies, not tool calls, so the tool allows 3 calls per run. Calls past that fail at once, without starting the server.
+- **Nothing sent to CrewAI.** By default, CrewAI sends usage data to its servers, and collects execution traces, which include prompts and replies, on a first run. `crew_agent/__init__.py` turns this off. In a test run through a proxy that records outgoing requests, CrewAI's defaults tried 26 requests to `telemetry.crewai.com` and 2 to PyPI. With these settings, there were none. Setting one of the variables yourself, for example `CREWAI_DISABLE_TELEMETRY=false`, overrides it.
+
 **RAG.** Retrieval, then augmentation, then generation: embed the question, pick the document whose embedding is most similar, put that document in the prompt, and ask the model to answer only from it.
 
 ## Project structure
@@ -337,6 +384,15 @@ The verdict at the end counts a review only if it ran after the code was last wr
 │   ├── validation.py     # Checks the task before any agent sees it
 │   ├── permissions.py    # Which tools each agent may use
 │   └── parallel_demo.py  # Times simulated workers run one by one and together
+├── crew_agent/           # Needs .venv-crew; see "CrewAI crew"
+│   ├── main.py           # Runs the crew and prints the final result
+│   ├── crew.py           # The crew with a manager, the memory crew, and their shared memory
+│   ├── agents.py         # The researcher, developer, and reviewer
+│   ├── tasks.py          # What each agent does, and whose results it receives
+│   ├── llm.py            # The workers' and manager's models, from .env
+│   ├── embeddings.py     # Embeddings from Ollama, for memory
+│   ├── mcp_adapter.py    # The MCP time server's tool as a CrewAI tool
+│   └── __init__.py       # Turns off CrewAI's telemetry and tracing; memory folder
 ├── graph_agent/
 │   ├── main.py           # Lists the tools, runs the graph for one request, prints the final state
 │   ├── graph.py          # The nodes, the routes, the graph, and run_graph(), which asks for approval
@@ -367,6 +423,7 @@ The verdict at the end counts a review only if it ran after the code was last wr
 ├── knowledge/            # Documents for the RAG assistant
 ├── tests/                # Unit tests
 ├── requirements.txt
+├── requirements-crew.txt # For .venv-crew only
 └── .env.example
 ```
 
@@ -377,6 +434,12 @@ python -m unittest
 ```
 
 The tests don't call a model, so they don't need Ollama. Some start the local MCP servers. They report `OK (expected failures=3)`. Each of the three expected failures marks a known limitation, such as keyword matching treating "Explain time complexity" as a time request. They're there to show those limits are real.
+
+The CrewAI tests run only in `.venv-crew`, and are skipped in `.venv`:
+
+```bash
+.venv-crew/bin/python -m unittest tests.test_crew_agent
+```
 
 `tests/test_file_tool.py` is a script rather than a test, so it prints a "file not found" message during the run. That's expected.
 
@@ -398,7 +461,10 @@ The tests don't call a model, so they don't need Ollama. Some start the local MC
 | `numpy` | Cosine similarity |
 | `fastmcp` | The MCP tool servers and the client that connects to them |
 | `langgraph` | The graph version of the agent in `graph_agent/` |
+| `crewai` | The crew in `crew_agent/`. In `requirements-crew.txt`, for `.venv-crew` only |
 
 ## Naming note
+
+The crew's folder is called `crew_agent/`, not `crewai/`, and the graph's `graph_agent/`, not `langgraph/`, for the same reason as below.
 
 The MCP folder is called `mcp_tools/`, not `mcp/`. A local folder named `mcp` clashes with the `mcp` package that fastmcp depends on: `import mcp.something` finds the installed package instead, and with an `__init__.py` the folder hides the real package, so `from fastmcp import Client` fails.
