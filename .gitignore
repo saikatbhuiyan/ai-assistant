@@ -2,3 +2,5 @@
 .env
 learning
 __pycache__
+.venv-crew
+.crew-memory
