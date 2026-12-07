@@ -1,5 +1,7 @@
+beautifulsoup4==4.15.0
 fastmcp==4.2.0
 langgraph==1.2.25
 numpy==2.5.4
 openai==3.45.0
 python-dotenv==1.2.4
+requests==2.34.2

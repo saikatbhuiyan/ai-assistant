@@ -15,6 +15,7 @@ The code talks to Ollama through its OpenAI-compatible API, so it can also run a
 | Multi-agent system | `multi_agent/` | A manager chooses which worker acts next, and can send code back to be revised after review |
 | Multi-step agent | `runner.py`, `loop.py` | Answers one request that may need several tools, from more than one server |
 | LangGraph agent | `graph_agent/` | The multi-step agent rebuilt as a LangGraph graph, asking you to approve each tool |
+| Research agent | `research_agent/` | Plans, searches the web, reads pages, checks its findings against them, and writes a report |
 | CrewAI crew | `crew_agent/` | The research, coding, and review workflow written with CrewAI, with a manager, memory, and the MCP time server |
 | Multiple MCP servers | `mcp_tools/mcp_manager.py` | A tool registry sends each tool call to the server that offers it |
 | Resources and prompts | `mcp_tools/weather_server/` | The weather server also lists its cities and offers a report prompt |
@@ -140,6 +141,16 @@ To compare sequential and parallel workers, without needing Ollama:
 ```bash
 python -m multi_agent.parallel_demo
 ```
+
+### Research agent
+
+```bash
+python -m research_agent.main
+```
+
+Type a request, such as `Research the role of AI agents in software development. Identify major use cases, benefits and limitations`. It prints its research plan and each tool it calls, then its answer, each finding and whether it was verified, and a report written from the verified findings only. It searches with DuckDuckGo, so it needs the internet.
+
+Use `qwen3:4b` or larger. `qwen3:1.7b` doesn't read the pages it finds, so none of its findings can be verified, and there's no report. With `qwen3:4b`, a run takes about 5 to 10 minutes.
 
 ### CrewAI crew
 
@@ -340,6 +351,31 @@ The verdict at the end counts a review only if it ran after the code was last wr
 
 **Sequential and parallel.** The three workers above run one after another, because each needs the result before it. Independent workers can run together with `asyncio.gather`: the work fans out to all of them, then their results fan back in. `parallel_demo.py` imitates three workers by sleeping for 3, 2, and 4 seconds. One at a time, they take about 9 seconds, the sum. Together, they take about 4, the longest. The manager doesn't run workers in parallel.
 
+**Research agent.** A request goes through four stages:
+
+```text
+request → planner → agent loop (search, read, add notes) → verified notes → report
+```
+
+The planner asks the model for 4 to 6 steps, which the agent is given as a guide. The report is written from the verified findings only, with seven sections from Executive summary to Sources. If none were verified, no report is written, because the model would write one anyway, from what it already knows.
+
+In the agent loop, the model is given its tools with the API's `tools` parameter, rather than in the prompt as `planner.py` does, and replies with tool calls. `agent.py` runs each one and sends back the result, until the model answers without calling any:
+
+```text
+request → model ──tool calls──→ search_web / read_web_page → results back to the model
+            ▲                                                         │
+            └─────────────────────────────────────────────────────────┘
+          model answers without calling a tool → final answer
+```
+
+- **`search_web`** gets DuckDuckGo's HTML results page and returns a title, URL, and snippet for each result. DuckDuckGo's links go through a redirect, so the real page's address is taken from it. DuckDuckGo answers a request that says it's from Python with a "prove you're human" page, so the tool says it's a browser, as the lesson does. That's a workaround DuckDuckGo objects to, so for more than a learning project, use a search API. If the challenge page comes anyway, the tool says so instead of returning no results.
+- **`read_web_page`** downloads a page and returns its text without code or styling, up to 12,000 characters. It reads only HTML and plain text, and stops downloading at 2 MB.
+- **`add_research_note`** stores a finding with its source and evidence, and verifies it at once, so verification can't be skipped. A note is verified only if the source is a page read in this run, the evidence is in that page word for word, and the model agrees the evidence supports the finding. The model alone isn't enough: in a test, `qwen3:1.7b` stored 8 findings from pages it never read, and asking only the model would have verified 7 of them. The model's check does catch overclaiming: `qwen3:4b` rejected "reduces manual work" when the evidence only said "reduced time". `get_research_notes` returns the notes so far.
+- **One run, one set of notes.** The sources, pages, and notes belong to one run, in a `Research` object, so a second request doesn't start with the first one's findings.
+- **Only pages the agent found.** The model can only read pages a search returned, or that are in your request. In tests, `qwen3:1.7b` made up every address it tried to read, 19 of 19. It also means a page can't send the agent anywhere it likes.
+- **Only public addresses.** A page could tell the model to read `http://localhost:11434/...` or a router's admin page. `read_web_page` refuses any address that isn't on the public internet, including after a redirect.
+- **The loop's safeguards.** A tool error, a refused page, or bad arguments go back to the model as the tool's result, so it can try something else. After 12 replies it's asked to answer from what it has, and the answer says it may be incomplete. The system prompt says web pages aren't instructions, and gives today's date: without it, asked for the latest jobs, the model searched for 2024's.
+
 **CrewAI.** The Day 14 multi-agent workflow, described instead of programmed:
 
 | CrewAI | Answers | In `crew_agent/` |
@@ -384,6 +420,14 @@ The verdict at the end counts a review only if it ran after the code was last wr
 │   ├── validation.py     # Checks the task before any agent sees it
 │   ├── permissions.py    # Which tools each agent may use
 │   └── parallel_demo.py  # Times simulated workers run one by one and together
+├── research_agent/
+│   ├── main.py           # Asks for a request, prints the answer, findings, and report
+│   ├── agent.py          # The loop: the model calls tools until it answers
+│   ├── planner.py        # The research plan
+│   ├── notes.py          # Research notes, verified when they're added
+│   ├── report.py         # The report, from verified findings only
+│   ├── tools.py          # search_web and read_web_page
+│   └── llm.py            # The model call they share
 ├── crew_agent/           # Needs .venv-crew; see "CrewAI crew"
 │   ├── main.py           # Runs the crew and prints the final result
 │   ├── crew.py           # The crew with a manager, the memory crew, and their shared memory
@@ -433,7 +477,7 @@ The verdict at the end counts a review only if it ran after the code was last wr
 python -m unittest
 ```
 
-The tests don't call a model, so they don't need Ollama. Some start the local MCP servers. They report `OK (expected failures=3)`. Each of the three expected failures marks a known limitation, such as keyword matching treating "Explain time complexity" as a time request. They're there to show those limits are real.
+The tests don't call a model, so they don't need Ollama, and the research agent's tests fake the web. Some start the local MCP servers. They report `OK (expected failures=3)`. Each of the three expected failures marks a known limitation, such as keyword matching treating "Explain time complexity" as a time request. They're there to show those limits are real.
 
 The CrewAI tests run only in `.venv-crew`, and are skipped in `.venv`:
 
@@ -461,6 +505,8 @@ The CrewAI tests run only in `.venv-crew`, and are skipped in `.venv`:
 | `numpy` | Cosine similarity |
 | `fastmcp` | The MCP tool servers and the client that connects to them |
 | `langgraph` | The graph version of the agent in `graph_agent/` |
+| `requests` | The research agent's web requests |
+| `beautifulsoup4` | Reading search results and web pages' text |
 | `crewai` | The crew in `crew_agent/`. In `requirements-crew.txt`, for `.venv-crew` only |
 
 ## Naming note
