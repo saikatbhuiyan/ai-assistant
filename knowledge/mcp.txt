@@ -1,0 +1,9 @@
+MCP, the Model Context Protocol, is an open standard for connecting AI applications to tools and data.
+
+An MCP server offers tools, resources, and prompts. An MCP client, inside the AI application, connects to a server, lists what it offers, and calls its tools.
+
+Tools are functions the model can ask to run, such as getting the current time. Resources are data the application can read, such as a list of cities. Prompts are reusable prompt templates.
+
+A local server can be started by the client and talk over standard input and output (stdio). A remote server runs on its own and is reached over HTTP.
+
+Because the protocol is shared, one server works with any MCP client, and one client can use many servers.
