@@ -16,6 +16,7 @@ The code talks to Ollama through its OpenAI-compatible API, so it can also run a
 | Multi-step agent | `runner.py`, `loop.py` | Answers one request that may need several tools, from more than one server |
 | LangGraph agent | `graph_agent/` | The multi-step agent rebuilt as a LangGraph graph, asking you to approve each tool |
 | Research agent | `research_agent/` | Plans, searches the web, reads pages, checks its findings against them, and writes a report |
+| LangChain | `langchain_agent/` | A chain built with LCEL, an agent with `create_agent` that uses the MCP servers' tools and searches your notes, and RAG |
 | CrewAI crew | `crew_agent/` | The research, coding, and review workflow written with CrewAI, with a manager, memory, and the MCP time server |
 | Multiple MCP servers | `mcp_tools/mcp_manager.py` | A tool registry sends each tool call to the server that offers it |
 | Resources and prompts | `mcp_tools/weather_server/` | The weather server also lists its cities and offers a report prompt |
@@ -64,8 +65,8 @@ The code talks to Ollama through its OpenAI-compatible API, so it can also run a
    | `MCP_TOKEN` | any long random text | Used only by `auth_example.py` |
    | `MANAGER_MODEL` | `qwen3:4b` | Optional. CrewAI crew only: the manager's model, if not `MODEL`. `qwen3:1.7b` is too small for it |
    | `REASONING_EFFORT` | `none` | Optional. CrewAI crew only. `none`, the default, turns Qwen3's thinking off. Leave it empty for a model that doesn't accept the setting |
-   | `LLM_MAX_ATTEMPTS` | `3` | Optional. Multi-agent system only: tries per model call, counting the first |
-   | `LLM_TIMEOUT` | `180` | Optional. Multi-agent system only: seconds to wait for each try. Keep it above your model's slowest normal reply |
+   | `LLM_MAX_ATTEMPTS` | `3` | Optional. Multi-agent system and LangChain only: tries per model call, counting the first |
+   | `LLM_TIMEOUT` | `180` | Optional. Multi-agent system and LangChain only: seconds to wait for each try. Keep it above your model's slowest normal reply |
 
    `.env` is in `.gitignore`. Don't commit it.
 
@@ -151,6 +152,27 @@ python -m research_agent.main
 Type a request, such as `Research the role of AI agents in software development. Identify major use cases, benefits and limitations`. It prints its research plan and each tool it calls, then its answer, each finding and whether it was verified, and a report written from the verified findings only. It searches with DuckDuckGo, so it needs the internet.
 
 Use `qwen3:4b` or larger. `qwen3:1.7b` doesn't read the pages it finds, so none of its findings can be verified, and there's no report. With `qwen3:4b`, a run takes about 5 to 10 minutes.
+
+### LangChain
+
+Each program answers one question:
+
+```bash
+python -m langchain_agent.main           # The agent: the MCP time and weather servers' tools, and your notes
+python -m langchain_agent.main --local   # The same, with the tools in langchain_agent/tools.py instead of the servers'
+python -m langchain_agent.ask            # A chain: answers as a teacher of AI agent engineering
+python -m langchain_agent.rag            # Answers from the documents in knowledge/
+python -m langchain_agent.retriever      # Prints the chunks of knowledge/ found for a question
+python -m langchain_agent.memory_demo    # The same two messages, without and with the conversation
+```
+
+- **`ask`**: type a question, such as `What is an autonomous AI agent?`. Only the text of the answer is printed. With `qwen3.8:27b`, a short answer took about 20 seconds.
+- **`main`**: type a request, such as `According to my notes, what is MCP? And what time is it?` or `Generate a 16 character password and roll a dice`. It prints each tool call and its result, then the answer. The model can copy a result wrongly: in one run, its answer left the first character off the password, so use the printed result.
+- **`rag`**: type a question, such as `What is MySQL used for?`. A question the documents don't cover, such as `What is Kubernetes?`, gets "I couldn't find that information in the knowledge base."
+- **`retriever`**: type a question, such as `What is MCP?`. It prints the 2 chunks closest to it and which file each is from. That's all the retriever does: it finds context, and doesn't answer.
+- **`memory_demo`**: says "My name is Nadia", then asks "What is my name?". Sent on their own, the model can't know the name. Sent with the conversation, it can.
+
+Searching the notes needs `nomic-embed-text` (`ollama pull nomic-embed-text`). The agent only needs it when it searches them.
 
 ### CrewAI crew
 
@@ -397,6 +419,45 @@ request → model ──tool calls──→ search_web / read_web_page → resul
 - **A limit on tool calls.** A small model sometimes asks for the same tool several times in one reply, and CrewAI runs each one. In one test run, the researcher started the server 1,450 times, over 8 minutes. CrewAI's `max_iter` limits replies, not tool calls, so the tool allows 3 calls per run. Calls past that fail at once, without starting the server.
 - **Nothing sent to CrewAI.** By default, CrewAI sends usage data to its servers, and collects execution traces, which include prompts and replies, on a first run. `crew_agent/__init__.py` turns this off. In a test run through a proxy that records outgoing requests, CrewAI's defaults tried 26 requests to `telemetry.crewai.com` and 2 to PyPI. With these settings, there were none. Setting one of the variables yourself, for example `CREWAI_DISABLE_TELEMETRY=false`, overrides it.
 
+**LangChain.** LangChain gives the pieces built by hand elsewhere in the project, such as the model call and the messages, a common interface: each is a *runnable* with `invoke()`. It doesn't make the model any better. `langchain_agent/` has three:
+
+- **The model.** `model.py` creates a `ChatOpenAI` with `MODEL`, `BASE_URL`, and `API_KEY` from `.env`. The lesson uses `ChatOllama` from `langchain-ollama`, which ignores `BASE_URL` and always uses Ollama on `localhost:11434`. `ChatOpenAI` works with Ollama, or any OpenAI-compatible server, like the rest of the project. Nothing else depends on which one it is, so switching means changing only the import and the constructor. LangChain sets no timeout, so a server that stops answering would make the program wait forever: `model.py` sets `LLM_TIMEOUT`, and `LLM_MAX_ATTEMPTS` tries.
+- **The prompt.** `prompt.py` is a `ChatPromptTemplate`: a system message, and a human message that's only `{question}`. `prompt.invoke({"question": ...})` fills it in and returns the messages, so they aren't written out for every question. The question is a value, not part of the template, so braces typed in it stay as they are.
+- **The parser.** `StrOutputParser` takes the model's reply, an `AIMessage` with metadata, and returns only its text, instead of reading `.content`.
+
+`chain.py` joins them with LCEL, LangChain's pipe operator, so each one's output is the next one's input:
+
+```text
+{"question": ...} → prompt → messages → model → AIMessage → parser → text
+```
+
+`chain.invoke({"question": ...})` runs all three, so the code doesn't call each one and pass the result along.
+
+**LangChain tools and agent.** `@tool` turns a function into a LangChain tool: its name, docstring, and argument types tell the model what it does and what to send. `tools.py` wraps the time, dice, and password functions from `tools/tools.py` this way. `model.bind_tools(tools)` only tells the model about them: its reply can ask for a tool, but nothing runs it.
+
+`create_agent(model=model, tools=tools)` in `agent.py` adds the loop that runs them, the same loop `research_agent/agent.py` writes by hand: the model's reply asks for tools, they run, the results go back to it, until it answers without asking for one. One `ainvoke()` runs the whole loop and returns every message: the question, each tool call, each result, and the answer.
+
+- **A limit on replies.** `create_agent` has no limit of its own, and LangGraph's stops a run only after about 5,000 replies. `agent.py` allows 10 per question, then stops with what it has.
+- **Errors go back to the model.** A tool's error, or arguments it doesn't accept, become the tool's result, so the model can try something else instead of the run ending.
+- **A limit on password length.** The model can ask for any length, so `generate_password` accepts 8 to 128 characters. Without a limit, asking for a billion would stall the program.
+
+**LangChain with MCP.** By default the agent uses the tools of the MCP time and weather servers, as well as `search_knowledge`. The lesson connects them with `langchain-mcp-adapters`, but every version of it needs the MCP SDK 1, and fastmcp 4 needs the MCP SDK 2, so installing it would break the project's servers and clients, as with CrewAI. `mcp_adapter.py` does it in about 20 lines instead: the project's client connects to the servers as it does for the other agents, and each server tool becomes a LangChain `StructuredTool` with the server's name, description, and argument schema, and a function that runs it on that server.
+
+**LangChain RAG.** `retriever.py` builds the retriever, which only finds context. `rag.py` uses it to answer:
+
+```text
+knowledge/*.txt → load → RecursiveCharacterTextSplitter → embeddings → InMemoryVectorStore → retriever
+question → {context: retriever → joined chunks, question} → prompt → model → parser → answer
+```
+
+Chunks are up to 300 characters, overlapping by 50. `mcp.txt` is split into three. The other documents are shorter than that, so each is one chunk. The vector store keeps their embeddings and returns the 2 closest to the question. The lesson loads the files with `TextLoader` and stores the embeddings in FAISS, both from `langchain-community`, which was archived in June 2026 and gets no more fixes. Loading a text file is only reading it, and `InMemoryVectorStore` from `langchain-core` searches a few notes as well as FAISS does. FAISS is built for millions of vectors. The prompt says to answer only from them, and what to say when the answer isn't there. Unlike `rag.py` at the top level, the answer can use two documents, not only the best one. The embeddings come from `nomic-embed-text` through `BASE_URL`, with `OpenAIEmbeddings`. Its token check is turned off: it would send OpenAI token numbers, which Ollama doesn't accept, and download OpenAI's token list from the internet.
+
+**The final agent.** The retriever is also a tool, `search_knowledge` in `rag.py`, so the agent decides when to search the notes, as it decides when to use the other tools. They're one list, whatever their source: the MCP servers' tools, or the local ones with `--local`, plus `search_knowledge`. Asked `According to my notes, what is MCP? And what time is it?`, it called `search_knowledge` and `get_current_time` together, and answered from both. The retriever is built the first time the tool runs, so a question that doesn't need the notes doesn't embed them. If the embedding model is missing, the error goes back to the model, like any tool's error.
+
+**State and memory.** A model call remembers nothing from the one before: `memory_demo.py` shows that only sending the conversation again lets the model answer "What is my name?". An agent's state, the messages in one `ainvoke()`, also holds each tool call and result, and is its short-term memory. Here it lasts one question. Remembering more, across runs, needs storage, such as a database or a vector store. A longer prompt isn't enough.
+
+**Nothing sent elsewhere.** LangSmith, LangChain's tracing service, is off unless you turn it on with `LANGSMITH_TRACING`. In runs of the chain, the agent, and RAG through a proxy that records outgoing requests, nothing was sent anywhere but the model's server.
+
 **RAG.** Retrieval, then augmentation, then generation: embed the question, pick the document whose embedding is most similar, put that document in the prompt, and ask the model to answer only from it.
 
 ## Project structure
@@ -428,6 +489,18 @@ request → model ──tool calls──→ search_web / read_web_page → resul
 │   ├── report.py         # The report, from verified findings only
 │   ├── tools.py          # search_web and read_web_page
 │   └── llm.py            # The model call they share
+├── langchain_agent/
+│   ├── main.py           # The agent: MCP or local tools and search_knowledge; prints each tool call
+│   ├── agent.py          # create_agent() with the model, the tools, and a limit on replies
+│   ├── tools.py          # The time, dice, and password functions as LangChain tools
+│   ├── mcp_adapter.py    # The MCP servers' tools as LangChain tools
+│   ├── ask.py            # Asks for a question and prints the chain's answer
+│   ├── chain.py          # prompt | model | parser, with LCEL
+│   ├── prompt.py         # The prompt template
+│   ├── rag.py            # The RAG chain, and the retriever as the search_knowledge tool
+│   ├── retriever.py      # Loads, splits, and embeds knowledge/; prints the chunks found for a question
+│   ├── memory_demo.py    # The same messages without and with the conversation
+│   └── model.py          # The chat model, from .env, with a timeout
 ├── crew_agent/           # Needs .venv-crew; see "CrewAI crew"
 │   ├── main.py           # Runs the crew and prints the final result
 │   ├── crew.py           # The crew with a manager, the memory crew, and their shared memory
@@ -464,7 +537,7 @@ request → model ──tool calls──→ search_web / read_web_page → resul
 ├── embedding.py          # Creates embeddings with nomic-embed-text
 ├── similarity.py         # Cosine similarity
 ├── data/                 # Text files for the file commands
-├── knowledge/            # Documents for the RAG assistant
+├── knowledge/            # Documents for the RAG assistants and search_knowledge
 ├── tests/                # Unit tests
 ├── requirements.txt
 ├── requirements-crew.txt # For .venv-crew only
@@ -477,7 +550,7 @@ request → model ──tool calls──→ search_web / read_web_page → resul
 python -m unittest
 ```
 
-The tests don't call a model, so they don't need Ollama, and the research agent's tests fake the web. Some start the local MCP servers. They report `OK (expected failures=3)`. Each of the three expected failures marks a known limitation, such as keyword matching treating "Explain time complexity" as a time request. They're there to show those limits are real.
+The tests don't call a model, so they don't need Ollama, and the research agent's tests fake the web. The LangChain tests run each program against a fake OpenAI-compatible server on `127.0.0.1`, which can ask for tools and return embeddings. Some start the local MCP servers. They report `OK (expected failures=3)`. Each of the three expected failures marks a known limitation, such as keyword matching treating "Explain time complexity" as a time request. They're there to show those limits are real.
 
 The CrewAI tests run only in `.venv-crew`, and are skipped in `.venv`:
 
@@ -485,7 +558,7 @@ The CrewAI tests run only in `.venv-crew`, and are skipped in `.venv`:
 .venv-crew/bin/python -m unittest tests.test_crew_agent
 ```
 
-`tests/test_file_tool.py` is a script rather than a test, so it prints a "file not found" message during the run. That's expected.
+`tests/test_file_tool.py` is a script rather than a test, so it prints a "file not found" message during the run. That's expected. So is a `ValueError: empty range in randint(1, 0)` traceback: a LangChain test makes the MCP time server's `roll_dice` fail on purpose, and the server logs it.
 
 ## Limitations
 
@@ -505,12 +578,16 @@ The CrewAI tests run only in `.venv-crew`, and are skipped in `.venv`:
 | `numpy` | Cosine similarity |
 | `fastmcp` | The MCP tool servers and the client that connects to them |
 | `langgraph` | The graph version of the agent in `graph_agent/` |
+| `langchain-core` | Prompt templates, output parsers, tools, the vector store, and LCEL in `langchain_agent/` |
+| `langchain-openai` | The chat model and embeddings in `langchain_agent/` |
+| `langchain` | `create_agent` and its middleware |
+| `langchain-text-splitters` | Splitting documents into chunks |
 | `requests` | The research agent's web requests |
 | `beautifulsoup4` | Reading search results and web pages' text |
 | `crewai` | The crew in `crew_agent/`. In `requirements-crew.txt`, for `.venv-crew` only |
 
 ## Naming note
 
-The crew's folder is called `crew_agent/`, not `crewai/`, and the graph's `graph_agent/`, not `langgraph/`, for the same reason as below.
+The crew's folder is called `crew_agent/`, not `crewai/`, the graph's `graph_agent/`, not `langgraph/`, and LangChain's `langchain_agent/`, not `langchain/`, for the same reason as below.
 
 The MCP folder is called `mcp_tools/`, not `mcp/`. A local folder named `mcp` clashes with the `mcp` package that fastmcp depends on: `import mcp.something` finds the installed package instead, and with an `__init__.py` the folder hides the real package, so `from fastmcp import Client` fails.
