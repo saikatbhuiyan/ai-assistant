@@ -17,7 +17,7 @@ def ask(messages, **options):
     """One request to the model. Returns its message."""
 
     response = client.chat.completions.create(
-        model=os.getenv("MODEL"), messages=messages, **options
+        model=os.getenv("MODEL") or "", messages=messages, **options
     )
 
     return response.choices[0].message

@@ -1,0 +1,5 @@
+{
+  "venvPath": ".",
+  "venv": ".venv",
+  "exclude": [".venv", ".venv-crew", "crew_agent", "tests/test_crew_agent.py", "**/__pycache__"]
+}

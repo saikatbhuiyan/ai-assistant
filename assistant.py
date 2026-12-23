@@ -15,7 +15,7 @@ load_dotenv()
 # Create AI client
 client = OpenAI(base_url=os.getenv("BASE_URL"), api_key=os.getenv("API_KEY"))
 
-model = os.getenv("MODEL")
+model = os.getenv("MODEL") or ""
 
 if not model:
     raise SystemExit("Set MODEL in the .env file, for example MODEL=qwen3:4b")
@@ -132,7 +132,8 @@ async def main():
                     ],
                 )
 
-                print("\nAI :", response.choices[0].message.content)
+                reply = response.choices[0].message.content
+                print("\nAI :", reply or "The model returned an empty reply.")
                 continue
 
             # The planner decides which tool to use, if any
@@ -148,7 +149,10 @@ async def main():
 
             response = client.chat.completions.create(model=model, messages=messages)
 
-            ai_reply = response.choices[0].message.content
+            ai_reply = (
+                response.choices[0].message.content
+                or "The model returned an empty reply."
+            )
 
             print("\nAI :", ai_reply)
 

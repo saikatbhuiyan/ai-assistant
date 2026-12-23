@@ -34,7 +34,7 @@ def positive_number(name, default, kind):
     return value
 
 
-MODEL = os.getenv("MODEL")
+MODEL = os.getenv("MODEL") or ""
 
 # Ollama's OpenAI-compatible endpoint. Ollama ignores the key, but the OpenAI
 # client refuses to start without one
