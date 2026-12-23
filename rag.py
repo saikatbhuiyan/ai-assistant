@@ -7,6 +7,14 @@ from embedding import create_embedding
 
 from similarity import cosine_similarity
 
+# Load configuration
+load_dotenv()
+
+model = os.getenv("MODEL") or ""
+
+if not model:
+    raise SystemExit("Set MODEL in the .env file, for example MODEL=qwen3:4b")
+
 documents = load_documents()
 
 if not documents:
@@ -17,9 +25,6 @@ document_embeddings = {}
 for filename, content in documents.items():
 
     document_embeddings[filename] = create_embedding(content)
-
-# Load configuration
-load_dotenv()
 
 # Create AI client
 client = OpenAI(base_url=os.getenv("BASE_URL"), api_key=os.getenv("API_KEY"))
@@ -75,7 +80,7 @@ while True:
             """
 
     response = client.chat.completions.create(
-        model=os.getenv("MODEL"), messages=[{"role": "user", "content": prompt}]
+        model=model, messages=[{"role": "user", "content": prompt}]
     )
 
     print("\nAI :", response.choices[0].message.content)

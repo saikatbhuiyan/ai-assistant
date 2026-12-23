@@ -60,7 +60,7 @@ User request:
 """
     response = client.chat.completions.create(
 
-        model=os.getenv("MODEL"),
+        model=os.getenv("MODEL") or "",
 
         messages=[
             {
@@ -128,7 +128,7 @@ If the request is complete, return:
 {{"tool": "finish", "arguments": {{}}}}
 """
     response = client.chat.completions.create(
-        model=os.getenv("MODEL"),
+        model=os.getenv("MODEL") or "",
         messages=[
             {"role": "system", "content": "You are an AI planner."},
             {"role": "user", "content": prompt},

@@ -7,6 +7,7 @@ handled here once, not in each agent.
 """
 
 import time
+from typing import Any
 
 from openai import (
     APIConnectionError,
@@ -53,7 +54,9 @@ def ask(prompt, json_reply=False) -> str:
         LLMError: If there's no reply after the last try, or the failure isn't
         one that trying again would fix.
     """
-    options = {"response_format": {"type": "json_object"}} if json_reply else {}
+    options: dict[str, Any] = (
+        {"response_format": {"type": "json_object"}} if json_reply else {}
+    )
 
     for attempt in range(1, LLM_MAX_ATTEMPTS + 1):
         logger.info(f"LLM request, attempt {attempt}/{LLM_MAX_ATTEMPTS}")

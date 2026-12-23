@@ -37,11 +37,13 @@ Do not mention state.
 Do not mention tools.
 """
     response = client.chat.completions.create(
-        model=os.getenv("MODEL"),
+        model=os.getenv("MODEL") or "",
         messages=[{"role": "user", "content": prompt}],
     )
 
-    return response.choices[0].message.content
+    return (
+        response.choices[0].message.content or "The model returned an empty reply."
+    )
 
 
 async def main():
