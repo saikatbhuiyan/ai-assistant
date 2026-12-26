@@ -1,12 +1,14 @@
+import os
 import socket
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest import mock
 
 from executor import execute_action
 from mcp_tools import TIME_SERVER, WEATHER_SERVER
-from mcp_tools.mcp_client import connect
+from mcp_tools.mcp_client import connect, disconnect, execute_tool
 from mcp_tools.mcp_manager import close_servers, create_tool_registry, run_tool
 
 
@@ -87,6 +89,23 @@ class TestWithRealServers(unittest.IsolatedAsyncioTestCase):
             with self.subTest(action=action):
                 observation = await execute_action(action, {}, self.registry)
                 self.assertEqual(len(observation), 12)
+
+
+class TestTimeZone(unittest.IsolatedAsyncioTestCase):
+
+    async def test_the_time_server_uses_and_names_the_zone_in_tz(self):
+        # Kathmandu is 5:45 ahead of UTC, which no default would give by chance
+        with mock.patch.dict(os.environ, {"TZ": "Asia/Kathmandu"}):
+            client = await connect(TIME_SERVER)
+
+        try:
+            result = await execute_tool(client, "get_current_time")
+        finally:
+            await disconnect(client)
+
+        kathmandu = datetime.now(timezone(timedelta(hours=5, minutes=45)))
+        shown = datetime.strptime(result, "%Y-%m-%d %H:%M:%S %z")
+        self.assertLess(abs(kathmandu - shown), timedelta(seconds=30))
 
 
 class TestRegistryFailures(unittest.IsolatedAsyncioTestCase):

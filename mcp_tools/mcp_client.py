@@ -1,4 +1,8 @@
+import os
+from pathlib import Path
+
 from fastmcp import Client
+from fastmcp.client.transports import PythonStdioTransport
 
 # Without a limit, a server that stops responding blocks the agent forever
 TIMEOUT_SECONDS = 30
@@ -15,6 +19,11 @@ async def connect(server):
     Returns:
         Client: The connected client, to pass to the other functions.
     """
+
+    # A local server is started with only a few of our environment variables, and
+    # TZ isn't one of them. In a container, the time server would then use UTC
+    if isinstance(server, Path) and (time_zone := os.getenv("TZ")):
+        server = PythonStdioTransport(server, env={"TZ": time_zone})
 
     # timeout limits each request; init_timeout limits connecting
     client = Client(server, timeout=TIMEOUT_SECONDS, init_timeout=TIMEOUT_SECONDS)

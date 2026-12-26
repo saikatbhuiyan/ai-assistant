@@ -6,17 +6,13 @@ how often, can be checked without a model. Some tests start the MCP servers.
 """
 
 import asyncio
-import json
-import math
 import os
 import re
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -50,120 +46,9 @@ from langchain_agent.tools import (
 )
 from mcp_tools import TIME_SERVER
 from mcp_tools.mcp_manager import close_servers, create_tool_registry
+from tests.fake_server import FakeServer, FakeServerTest, text_reply, tool_reply
 
 REPLY = "An agent is a model that uses tools in a loop."
-
-# The fake embeddings: one number per word, so texts that share these words
-# are close together
-KEYWORDS = ["mysql", "python", "weather", "machine"]
-
-
-def text_reply(content):
-    return {"role": "assistant", "content": content}
-
-
-def tool_reply(name, arguments):
-    return {
-        "role": "assistant",
-        "content": "",
-        "tool_calls": [
-            {
-                "id": "call_1",
-                "type": "function",
-                "function": {"name": name, "arguments": json.dumps(arguments)},
-            }
-        ],
-    }
-
-
-def chat_completion(message):
-    return {
-        "id": "1",
-        "object": "chat.completion",
-        "created": 0,
-        "model": "test-model",
-        "choices": [
-            {
-                "index": 0,
-                "message": message,
-                "finish_reason": "tool_calls" if "tool_calls" in message else "stop",
-            }
-        ],
-    }
-
-
-def fake_embedding(text):
-    vector = [text.lower().count(word) for word in KEYWORDS] + [0.01]
-    length = math.sqrt(sum(x * x for x in vector))
-    return [x / length for x in vector]
-
-
-class FakeServer:
-    """
-    Answers like an OpenAI-compatible server and records each request's path
-    and body.
-
-    replies are the chat replies, in order, the last one repeated. Each is a
-    message, "fail" for an error 500, or "hang" to never answer. Embeddings
-    are made from KEYWORDS.
-    """
-
-    def __init__(self, *replies):
-        self.requests = []
-        self.stop = threading.Event()
-        server = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                server.requests.append((self.path, body))
-
-                if self.path.endswith("/embeddings"):
-                    status, reply = 200, {
-                        "object": "list",
-                        "model": body["model"],
-                        "data": [
-                            {"object": "embedding", "index": i, "embedding": fake_embedding(text)}
-                            for i, text in enumerate(body["input"])
-                        ],
-                    }
-                else:
-                    chat = [r for r in server.requests if r[0].endswith("/chat/completions")]
-                    message = replies[min(len(chat), len(replies)) - 1]
-
-                    if message == "hang":
-                        server.stop.wait(30)
-                        return
-
-                    if message == "fail":
-                        status, reply = 500, {"error": {"message": "server error"}}
-                    else:
-                        status, reply = 200, chat_completion(message)
-
-                data = json.dumps(reply).encode()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-
-            def log_message(self, *args):
-                pass
-
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.httpd.server_port}/v1"
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
-
-    def chat_requests(self):
-        return [body for path, body in self.requests if path.endswith("/chat/completions")]
-
-    def embedding_requests(self):
-        return [body for path, body in self.requests if path.endswith("/embeddings")]
-
-    def close(self):
-        self.stop.set()
-        self.httpd.shutdown()
-        self.httpd.server_close()
 
 
 def run_program(module, question, base_url, *args, **env):
@@ -191,14 +76,6 @@ def run_program(module, question, base_url, *args, **env):
         text=True,
         timeout=120,
     )
-
-
-class FakeServerTest(unittest.TestCase):
-
-    def start_server(self, *replies):
-        server = FakeServer(*replies)
-        self.addCleanup(server.close)
-        return server
 
 
 class TestPrompt(unittest.TestCase):
@@ -372,6 +249,14 @@ class TestMcpAdapter(unittest.TestCase):
             return await dice.ainvoke({"sides": 0})
 
         self.assertIn("ToolError", asyncio.run(self.with_time_server(check)))
+
+    def test_the_server_refuses_a_password_length_outside_the_limits(self):
+        async def check(tool_registry, tools):
+            password = next(t for t in tools if t.name == "generate_password")
+            return [await password.ainvoke({"length": length}) for length in [7, 129]]
+
+        for result in asyncio.run(self.with_time_server(check)):
+            self.assertIn("ToolError", result)
 
 
 class TestAgent(FakeServerTest):
