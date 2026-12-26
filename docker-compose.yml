@@ -1,0 +1,25 @@
+services:
+  api:
+    build: .
+    ports:
+      # 127.0.0.1: only this computer can reach it, since the API has no login
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - .env
+    environment:
+      # Replaces the address in .env: in a container, localhost is the
+      # container itself, not the computer where Ollama runs
+      BASE_URL: ${DOCKER_BASE_URL:-http://host.docker.internal:11434/v1}
+      # Starts the weather server inside the container. An address in .env
+      # would point at the container too
+      WEATHER_SERVER_URL: ""
+    extra_hosts:
+      # Docker Desktop knows this name by itself. Linux needs this line
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      # /ready answers 503 when the agent can't work, and urlopen fails on that.
+      # "docker compose ps" then shows the container as unhealthy
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready')"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s

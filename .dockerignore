@@ -1,0 +1,15 @@
+# Everything stays out of the image except what the API needs. That way .env,
+# or a file with a password added later, can't end up in it by mistake
+*
+
+!requirements.txt
+!agent_api
+!langchain_agent
+!mcp_tools
+!multi_agent
+!tools
+!knowledge
+
+**/__pycache__
+**/.DS_Store
+**/.env

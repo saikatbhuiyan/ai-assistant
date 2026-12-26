@@ -55,7 +55,7 @@ class TestMcpAdapter(unittest.TestCase):
     def test_it_gets_the_time_from_the_real_server(self):
         result = asyncio.run(call_mcp_tool("get_current_time"))
 
-        self.assertRegex(result, r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+        self.assertRegex(result, r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \S+$")
 
     def test_a_failing_tool_raises(self):
         with self.assertRaisesRegex(RuntimeError, "Unknown tool"):

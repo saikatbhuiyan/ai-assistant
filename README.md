@@ -17,6 +17,8 @@ The code talks to Ollama through its OpenAI-compatible API, so it can also run a
 | LangGraph agent | `graph_agent/` | The multi-step agent rebuilt as a LangGraph graph, asking you to approve each tool |
 | Research agent | `research_agent/` | Plans, searches the web, reads pages, checks its findings against them, and writes a report |
 | LangChain | `langchain_agent/` | A chain built with LCEL, an agent with `create_agent` that uses the MCP servers' tools and searches your notes, and RAG |
+| HTTP API | `agent_api/`, `Dockerfile` | The LangChain agent as a FastAPI service, with health checks, a time limit, a rate limit, and request IDs. Runs with or without Docker |
+| Evaluation | `evaluation/` | Asks the agent questions with known right behaviour, and scores its tool calls and answers |
 | CrewAI crew | `crew_agent/` | The research, coding, and review workflow written with CrewAI, with a manager, memory, and the MCP time server |
 | Multiple MCP servers | `mcp_tools/mcp_manager.py` | A tool registry sends each tool call to the server that offers it |
 | Resources and prompts | `mcp_tools/weather_server/` | The weather server also lists its cities and offers a report prompt |
@@ -32,6 +34,7 @@ The code talks to Ollama through its OpenAI-compatible API, so it can also run a
 - **Ollama**, running locally, with:
   - a chat model, for example `qwen3:4b`
   - the embedding model `nomic-embed-text`, needed only for `rag.py`
+- **Docker**, only to run the API in a container
 
 ## Setup
 
@@ -67,6 +70,10 @@ The code talks to Ollama through its OpenAI-compatible API, so it can also run a
    | `REASONING_EFFORT` | `none` | Optional. CrewAI crew only. `none`, the default, turns Qwen3's thinking off. Leave it empty for a model that doesn't accept the setting |
    | `LLM_MAX_ATTEMPTS` | `3` | Optional. Multi-agent system and LangChain only: tries per model call, counting the first |
    | `LLM_TIMEOUT` | `180` | Optional. Multi-agent system and LangChain only: seconds to wait for each try. Keep it above your model's slowest normal reply |
+   | `CHAT_TIMEOUT` | `180` | Optional. HTTP API and evaluation only: seconds to wait for an answer, including every model call and tool |
+   | `RATE_LIMIT_PER_MINUTE` | `10` | Optional. HTTP API only: questions one client may ask per minute |
+   | `DOCKER_BASE_URL` | `http://host.docker.internal:11434/v1` | Optional. Docker only: replaces `BASE_URL` in the container. The default is Ollama on this computer |
+   | `TZ` | `Europe/Paris` | Optional. Your time zone, for Docker: a container uses UTC without it. Leave the line out rather than empty |
 
    `.env` is in `.gitignore`. Don't commit it.
 
@@ -173,6 +180,65 @@ python -m langchain_agent.memory_demo    # The same two messages, without and wi
 - **`memory_demo`**: says "My name is Nadia", then asks "What is my name?". Sent on their own, the model can't know the name. Sent with the conversation, it can.
 
 Searching the notes needs `nomic-embed-text` (`ollama pull nomic-embed-text`). The agent only needs it when it searches them.
+
+### HTTP API
+
+```bash
+python -m agent_api.main
+```
+
+This serves the LangChain agent, with the MCP servers' tools and your notes, at `http://127.0.0.1:8000`. `--port` changes the port, which is needed if the weather server is running over HTTP, since it uses 8000 too. Press Ctrl+C to stop it.
+
+Open `http://127.0.0.1:8000/docs` to try it in the browser, or:
+
+```bash
+curl http://127.0.0.1:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{"message": "What time is it, and what is the weather in Delhi?"}'
+```
+
+```json
+{"answer": "It's 9:06 PM, and it's sunny in Delhi, with a temperature of 32°C."}
+```
+
+| Endpoint | What it does |
+| --- | --- |
+| `POST /chat` | Asks the agent one question. It doesn't remember earlier ones |
+| `GET /health` | Is the API running? Always `{"status": "ok"}` |
+| `GET /ready` | Could the agent answer now? 503 with the reasons if not, such as a stopped Ollama |
+
+| Status of `/chat` | Meaning |
+| --- | --- |
+| 200 | An answer |
+| 422 | The message is missing, empty, or over 5,000 characters |
+| 429 | Over the rate limit. The `Retry-After` header says how many seconds to wait |
+| 500 | The agent failed. The log says why |
+| 502 | The model returned an empty answer |
+| 503 | The model server can't be reached |
+| 504 | No answer within `CHAT_TIMEOUT` |
+
+Every response has an `X-Request-ID` header. Search the log for it to find everything about that request. With `qwen3.8:27b`, answers took 4 to 27 seconds.
+
+**This is for learning only.** It has no login and no HTTPS, so it listens only on `127.0.0.1`, which other computers can't reach.
+
+#### With Docker
+
+```bash
+docker compose up --build
+```
+
+The API is then at the same address, and uses Ollama on your computer. `docker compose ps` shows whether it's healthy, which means `/ready` says so. Press Ctrl+C to stop it, and run `docker compose down` to remove the container. After changing the code, use `--build` again, or the old code keeps running.
+
+Set `TZ` in `.env`, or the agent gives the time in UTC. On Linux, Ollama must also accept connections from the container: start it with `OLLAMA_HOST=0.0.0.0`, and keep port 11434 closed to other computers with a firewall.
+
+### Evaluation
+
+```bash
+python -m evaluation.main            # Each question once
+python -m evaluation.main --runs 5   # Five times: a model can be right once by chance
+```
+
+It asks the agent the questions in `evaluation/cases.py` and prints `PASS` or `FAIL` for each, how long it took, and what was wrong. Run it after changing the model, a prompt, or a tool. If fewer than 95% pass, it exits with an error, so a script can stop there. With `qwen3.8:27b`, all 10 passed, in about 2 minutes. `qwen3:1.7b` passed them too, so the questions are still easy: add the ones your agent gets wrong.
 
 ### CrewAI crew
 
@@ -456,6 +522,30 @@ Chunks are up to 300 characters, overlapping by 50. `mcp.txt` is split into thre
 
 **State and memory.** A model call remembers nothing from the one before: `memory_demo.py` shows that only sending the conversation again lets the model answer "What is my name?". An agent's state, the messages in one `ainvoke()`, also holds each tool call and result, and is its short-term memory. Here it lasts one question. Remembering more, across runs, needs storage, such as a database or a vector store. A longer prompt isn't enough.
 
+**HTTP API.** `agent_api/` puts the LangChain agent behind a FastAPI service, so another program can use it, not only someone at the terminal. The agent itself is unchanged:
+
+```text
+POST /chat → valid? → under the rate limit? → agent, within CHAT_TIMEOUT → answer
+              422            429               500, 502, 503, 504
+```
+
+- **Started once.** The MCP servers start with the API and stop with it, in FastAPI's `lifespan`, not for every question. All requests share them. A model server that isn't running doesn't stop the API from starting, because it may come later.
+- **Alive isn't ready.** `/health` checks nothing, because a platform restarts a service that fails it, and that wouldn't bring back Ollama. `/ready` asks the model server for its list of models, through the agent's own client, so it checks the address the agent really uses, and asks each MCP server for its tools. It answers 503 when something is missing, because monitoring reads the status, not the text. The lesson's version answers 200 either way.
+- **One time limit for the whole answer.** When `CHAT_TIMEOUT` is over, the run is cancelled, so the model stops too.
+- **No retry of the whole run.** The lesson retries it with `tenacity`. Here, the model client already retries each model call, so the two would multiply, and tools would run a second time.
+- **Errors for two readers.** The client is told what kind of failure it was, and the log has the details, which can include addresses and paths.
+- **Request IDs.** Each request gets one, and every log line about it has it, so lines from several requests can be told apart. The log has the message's length, not its text.
+- **Rate limit.** A sliding window over the last 60 seconds for each client address. The API ignores the `X-Forwarded-For` header, which a client could use to claim another address.
+
+**Docker.** The `Dockerfile` copies `requirements.txt` before the code, so a change in the code doesn't install everything again, and runs the API as a normal user, not root. `.dockerignore` keeps everything out of the image except the folders the API needs, so `.env` can't end up in it. Settings are given when the container starts. In a container, `localhost` is the container itself, so `docker-compose.yml` replaces `BASE_URL` with `host.docker.internal`, which is your computer.
+
+**Time zones.** A container's clock uses UTC. The MCP client passes `TZ` on to the servers it starts, since MCP gives them only a few environment variables, and the time server's answer names its zone.
+
+**Evaluation.** A 200 says that something was answered, not that it was right. `evaluation/` runs the same agent the API serves:
+
+- **Code checks what code can.** Each expected tool must be called once, with the arguments that matter, and no other tool. One question needs no tool, because an agent that calls everything would otherwise score full marks.
+- **A judge checks the rest.** For a question with many right wordings, the model compares the answer with a reference answer, and says yes or no. The judge is the same model, so it can be wrong: with `qwen3.8:27b`, it judged 7 of 7 test answers correctly, including one that told it to say yes. A reply it can't read counts as wrong.
+
 **Nothing sent elsewhere.** LangSmith, LangChain's tracing service, is off unless you turn it on with `LANGSMITH_TRACING`. In runs of the chain, the agent, and RAG through a proxy that records outgoing requests, nothing was sent anywhere but the model's server.
 
 **RAG.** Retrieval, then augmentation, then generation: embed the question, pick the document whose embedding is most similar, put that document in the prompt, and ask the model to answer only from it.
@@ -501,6 +591,18 @@ Chunks are up to 300 characters, overlapping by 50. `mcp.txt` is split into thre
 │   ├── retriever.py      # Loads, splits, and embeds knowledge/; prints the chunks found for a question
 │   ├── memory_demo.py    # The same messages without and with the conversation
 │   └── model.py          # The chat model, from .env, with a timeout
+├── agent_api/
+│   ├── main.py           # The FastAPI app: /chat, /health, and /ready, and the command that serves it
+│   ├── agent.py          # Starts the MCP servers and builds the agent
+│   ├── schemas.py        # What a request and a response look like
+│   ├── readiness.py      # Checks the model server, the model, and the MCP servers
+│   ├── rate_limit.py     # Questions per client per minute
+│   └── config.py         # The time limit and the rate limit, from .env
+├── evaluation/
+│   ├── main.py           # Asks each question and prints the score
+│   ├── cases.py          # The questions and what the agent should do
+│   ├── checks.py         # Compares the tool calls with the expected ones
+│   └── judge.py          # Asks the model whether an answer matches the reference
 ├── crew_agent/           # Needs .venv-crew; see "CrewAI crew"
 │   ├── main.py           # Runs the crew and prints the final result
 │   ├── crew.py           # The crew with a manager, the memory crew, and their shared memory
@@ -539,6 +641,9 @@ Chunks are up to 300 characters, overlapping by 50. `mcp.txt` is split into thre
 ├── data/                 # Text files for the file commands
 ├── knowledge/            # Documents for the RAG assistants and search_knowledge
 ├── tests/                # Unit tests
+├── Dockerfile            # The image for the API
+├── .dockerignore         # What goes into the image
+├── docker-compose.yml    # Runs the API in a container, with settings from .env
 ├── requirements.txt
 ├── requirements-crew.txt # For .venv-crew only
 └── .env.example
@@ -550,7 +655,7 @@ Chunks are up to 300 characters, overlapping by 50. `mcp.txt` is split into thre
 python -m unittest
 ```
 
-The tests don't call a model, so they don't need Ollama, and the research agent's tests fake the web. The LangChain tests run each program against a fake OpenAI-compatible server on `127.0.0.1`, which can ask for tools and return embeddings. Some start the local MCP servers. They report `OK (expected failures=3)`. Each of the three expected failures marks a known limitation, such as keyword matching treating "Explain time complexity" as a time request. They're there to show those limits are real.
+The tests don't call a model, so they don't need Ollama, and the research agent's tests fake the web. The LangChain tests run each program against a fake OpenAI-compatible server on `127.0.0.1`, which can ask for tools and return embeddings. The API's tests do the same with the real API on a free port, and the evaluation's with the evaluation. Some start the local MCP servers. They report `OK (expected failures=3)`. Each of the three expected failures marks a known limitation, such as keyword matching treating "Explain time complexity" as a time request. They're there to show those limits are real.
 
 The CrewAI tests run only in `.venv-crew`, and are skipped in `.venv`:
 
@@ -567,6 +672,9 @@ The CrewAI tests run only in `.venv-crew`, and are skipped in `.venv`:
 - **The agent answers one question per run, with at most 5 steps.** It also rewrites tool results in its final answer, so compare anything exact, such as a password, with the printed observation.
 - **Each message waits for an extra model call.** The planner answers before the main reply, which adds a few seconds with larger models.
 - **RAG uses only the single best document.** It always returns something, even for unrelated questions, so the prompt tells the model to say when the answer isn't in it. Questions spanning two documents get partial answers.
+- **The API has no login.** Anyone who can reach it can use the model, so it's reachable only from this computer. Before opening it to others, it needs at least a login, HTTPS, and limits per user instead of per address.
+- **The API doesn't restart a dead MCP server.** `/ready` reports it, and restarting the API starts it again.
+- **A client that gives up doesn't stop the agent.** The run continues until it's finished or `CHAT_TIMEOUT` is over.
 - **Embeddings are recomputed every time `rag.py` starts.** Nothing is stored between runs.
 
 ## Dependencies
@@ -582,6 +690,8 @@ The CrewAI tests run only in `.venv-crew`, and are skipped in `.venv`:
 | `langchain-openai` | The chat model and embeddings in `langchain_agent/` |
 | `langchain` | `create_agent` and its middleware |
 | `langchain-text-splitters` | Splitting documents into chunks |
+| `fastapi` | The HTTP API in `agent_api/` |
+| `uvicorn` | The server that runs it |
 | `requests` | The research agent's web requests |
 | `beautifulsoup4` | Reading search results and web pages' text |
 | `crewai` | The crew in `crew_agent/`. In `requirements-crew.txt`, for `.venv-crew` only |
