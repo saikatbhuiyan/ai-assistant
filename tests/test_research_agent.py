@@ -1,5 +1,7 @@
 """Tests for research_agent/. No network or model: HTTP and the model are faked."""
 
+import contextlib
+import io
 import json
 import socket
 from datetime import date
@@ -9,7 +11,7 @@ from unittest import mock
 import requests
 from openai.types.chat import ChatCompletionMessage
 
-from research_agent import agent, tools
+from research_agent import agent, main, tools
 from research_agent.agent import MAX_STEPS, Research, research_agent, run_tool
 from research_agent.notes import (
     MIN_EVIDENCE_CHARACTERS,
@@ -285,7 +287,6 @@ class FakeTools(unittest.TestCase):
     """Replaces the web tools with fakes that check their arguments."""
 
     def setUp(self):
-        self.enterContext(mock.patch("builtins.print"))
         self.search = self.enterContext(
             mock.patch.object(
                 agent, "search_web", autospec=True, return_value=SEARCH_RESULTS
@@ -301,9 +302,10 @@ class TestRunTool(FakeTools):
     def test_a_search_returns_json_and_records_its_urls(self):
         research = Research()
 
-        result = run_tool("search_web", '{"query": "agents"}', research)
+        result, error = run_tool("search_web", '{"query": "agents"}', research)
 
         self.assertEqual(json.loads(result), SEARCH_RESULTS)
+        self.assertIsNone(error)
         self.search.assert_called_once_with("agents", 5)
         self.assertEqual(research.sources, {"https://found.example/p"})
 
@@ -311,34 +313,38 @@ class TestRunTool(FakeTools):
         research = Research(sources={"https://found.example/p"})
 
         made_up = '{"url": "https://made-up.example/"}'
-        result = run_tool("read_web_page", made_up, research)
+        result, error = run_tool("read_web_page", made_up, research)
 
         self.read.assert_not_called()
-        self.assertIn("wasn't in any search result", result)
+        self.assertTrue(result.startswith("Error: "))
+        self.assertIn("wasn't in any search result", error or "")
         self.assertIn("https://found.example/p", result)
 
-        self.assertEqual(run_tool("read_web_page", FOUND_URL, research), PAGE)
+        self.assertEqual(run_tool("read_web_page", FOUND_URL, research), (PAGE, None))
         # Kept, to check evidence against
         self.assertEqual(research.pages, {"https://found.example/p": PAGE})
 
     def test_reading_before_any_search_says_to_search(self):
-        result = run_tool("read_web_page", '{"url": "https://x.example/"}', Research())
+        result, _ = run_tool("read_web_page", '{"url": "https://x.example/"}', Research())
 
         self.assertIn("Use search_web first", result)
 
     def test_failures_are_returned_to_the_model(self):
-        self.search.side_effect = [requests.ConnectionError("offline")]
+        self.search.side_effect = [requests.ConnectionError("offline"), KeyError()]
 
-        # The order matters: only the last call reaches the fake search
+        # The order matters: only the last two calls reach the fake search
         for name, arguments, expected in [
             ("send_email", "{}", "unknown tool 'send_email'"),
             ("search_web", "not json", "Error: JSONDecodeError"),
             ("search_web", '["agents"]', "must be a JSON object"),
             ("search_web", '{"q": "agents"}', "Error: TypeError"),
             ("search_web", '{"query": "agents"}', "ConnectionError: offline"),
+            ("search_web", '{"query": "agents"}', "Error: KeyError"),
         ]:
             with self.subTest(name=name, arguments=arguments):
-                self.assertIn(expected, run_tool(name, arguments, Research()))
+                result, error = run_tool(name, arguments, Research())
+                self.assertIn(expected, result)
+                self.assertTrue(error)
 
 
 class TestResearchNotes(unittest.TestCase):
@@ -469,9 +475,9 @@ class TestResearchAgent(FakeTools):
             mock.patch("research_agent.notes.ask", return_value=judge(True))
         )
 
-    def run_with(self, *replies, request="Research agents"):
+    def run_with(self, *replies, request="Research agents", **options):
         with mock.patch.object(agent, "ask", side_effect=list(replies)) as ask:
-            return research_agent(request), ask
+            return research_agent(request, **options), ask
 
     def test_answers_without_tools_when_none_are_called(self):
         result, ask = self.run_with(reply("Done."))
@@ -558,10 +564,79 @@ class TestResearchAgent(FakeTools):
         self.assertEqual(len(second.notes), 1)
         self.assertEqual(second.verified_notes, [])
 
+    def test_each_thing_it_does_is_reported_when_it_happens(self):
+        self.read.side_effect = [requests.ConnectionError("offline"), PAGE]
+        note = json.dumps(
+            {"source": "https://found.example/p", "finding": "F", "evidence": EVIDENCE}
+        )
+        events = []
+
+        self.run_with(
+            reply(calls=[("c1", "search_web", '{"query": "agents"}')]),
+            reply(calls=[("c2", "read_web_page", FOUND_URL)]),
+            reply(calls=[("c3", "read_web_page", FOUND_URL),
+                         ("c4", "add_research_note", note)]),
+            reply("Done."),
+            on_event=events.append,
+        )
+
+        def step(number):
+            return {"type": "step", "step": number, "max_steps": MAX_STEPS}
+
+        def tool(name, arguments, error=None):
+            return [
+                {"type": "tool", "name": name, "arguments": arguments},
+                {"type": "tool_done", "name": name, "error": error},
+            ]
+
+        self.assertEqual(
+            events,
+            [
+                {"type": "planning"},
+                {"type": "plan", "plan": "1. Look"},
+                step(1),
+                *tool("search_web", '{"query": "agents"}'),
+                step(2),
+                *tool("read_web_page", FOUND_URL, "offline"),
+                step(3),
+                *tool("read_web_page", FOUND_URL),
+                *tool("add_research_note", note),
+                {
+                    "type": "note",
+                    "note": {
+                        "source": "https://found.example/p",
+                        "finding": "F",
+                        "evidence": EVIDENCE,
+                        "verified": True,
+                        "explanation": "Because.",
+                    },
+                },
+                step(4),
+            ],
+        )
+
+    def test_an_error_from_the_listener_ends_the_research(self):
+        def stop_at_the_first_tool(event):
+            if event["type"] == "tool":
+                raise KeyError("stop")
+
+        with self.assertRaises(KeyError):
+            self.run_with(
+                reply(calls=[("c1", "search_web", '{"query": "agents"}')]),
+                on_event=stop_at_the_first_tool,
+            )
+
+        self.search.assert_not_called()
+
     def test_the_step_limit_ends_with_an_answer_from_what_it_found(self):
         search_again = reply(calls=[("c", "search_web", '{"query": "more"}')])
 
-        result, ask = self.run_with(*[search_again] * MAX_STEPS, reply("Partial."))
+        events = []
+
+        result, ask = self.run_with(
+            *[search_again] * MAX_STEPS, reply("Partial."), on_event=events.append
+        )
+        self.assertEqual(events[-1], {"type": "step_limit", "max_steps": MAX_STEPS})
 
         self.assertEqual(ask.call_count, MAX_STEPS + 1)
         self.assertEqual(self.search.call_count, MAX_STEPS)
@@ -571,6 +646,37 @@ class TestResearchAgent(FakeTools):
             result.answer.startswith(f"I stopped searching after {MAX_STEPS} steps")
         )
         self.assertTrue(result.answer.endswith("Partial."))
+
+
+class TestMain(unittest.TestCase):
+
+    def test_the_terminal_shows_the_plan_each_step_and_each_tool(self):
+        def research(request, on_event):
+            for event in [
+                {"type": "planning"},
+                {"type": "plan", "plan": "1. Look"},
+                {"type": "step", "step": 1, "max_steps": 12},
+                {"type": "tool", "name": "search_web", "arguments": '{"query": "a"}'},
+                {"type": "tool_done", "name": "search_web", "error": None},
+            ]:
+                on_event(event)
+            return agent.ResearchResult("1. Look", "Done.", [])
+
+        with (
+            mock.patch.dict("os.environ", MODEL="test-model"),
+            mock.patch("builtins.input", return_value="Research agents"),
+            mock.patch.object(main, "research_agent", research),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            main.main()
+
+        self.assertTrue(
+            output.getvalue().startswith(
+                "Research plan:\n1. Look\n\nAgent step 1\n"
+                'Calling tool: search_web {"query": "a"}\n\n====='
+            ),
+            output.getvalue(),
+        )
 
 
 if __name__ == "__main__":

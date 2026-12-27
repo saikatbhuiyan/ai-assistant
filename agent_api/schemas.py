@@ -10,16 +10,21 @@ from pydantic import BaseModel, StringConstraints
 from multi_agent.validation import MAX_TASK_LENGTH
 
 
+# The spaces go first, so "   " is empty. A model given an empty question
+# doesn't refuse it: it makes up something to answer
+Question = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_TASK_LENGTH),
+]
+
+
 class ChatRequest(BaseModel):
-    # The spaces go first, so "   " is empty. A model given an empty question
-    # doesn't refuse it: it makes up something to answer
-    message: Annotated[
-        str,
-        StringConstraints(
-            strip_whitespace=True, min_length=1, max_length=MAX_TASK_LENGTH
-        ),
-    ]
+    message: Question
 
 
 class ChatResponse(BaseModel):
     answer: str
+
+
+class ResearchRequest(BaseModel):
+    topic: Question

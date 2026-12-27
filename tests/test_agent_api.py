@@ -5,6 +5,7 @@ fake model server, and send it requests as a client would.
 """
 
 import asyncio
+import http.client
 import json
 import os
 import re
@@ -12,11 +13,13 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
 from contextlib import asynccontextmanager
+from pathlib import Path
 from unittest import mock
 
 import httpx2
@@ -27,9 +30,10 @@ from openai import APIConnectionError, APITimeoutError
 # langchain_agent.model stops the program if MODEL isn't set
 os.environ.setdefault("MODEL", "test-model")
 
-from agent_api.main import app
+from agent_api.main import FRONTEND, app
 from agent_api.rate_limit import RateLimiter
 from multi_agent.validation import MAX_TASK_LENGTH
+from research_agent.agent import ResearchResult
 from tests.fake_server import FakeServerTest, text_reply, tool_reply
 
 MODEL_REQUEST = httpx2.Request("POST", "http://secret-address:11434/v1")
@@ -43,29 +47,41 @@ def run_with(answer, *tool_calls):
     return [HumanMessage("Q"), AIMessage("", tool_calls=calls), AIMessage(answer)]
 
 
-class TestChat(unittest.TestCase):
+class ApiTest(unittest.TestCase):
 
-    def start_api(self, ask_agent, limit=100, timeout=30.0):
-        """The API in this process, with ask_agent as the agent."""
+    def start_with(self, **replacements):
+        """The API in this process, with these names in agent_api replaced."""
 
         @asynccontextmanager
         async def running_agent():
             yield "the agent", []
 
-        for name, value in [
-            ("running_agent", running_agent),
-            ("ask_agent", ask_agent),
-            ("RATE_LIMIT_PER_MINUTE", limit),
-            ("CHAT_TIMEOUT", timeout),
-            # Otherwise the log lines would appear among the test results
-            ("setup_logging", lambda: None),
-        ]:
-            patch = mock.patch(f"agent_api.main.{name}", value)
-            patch.start()
-            self.addCleanup(patch.stop)
+        for name, value in {
+            "main.running_agent": running_agent,
+            # Otherwise log lines would appear among the test results: with a
+            # folder that exists, it doesn't say that the page isn't built
+            "main.setup_logging": lambda: None,
+            "main.FRONTEND": Path(__file__).parent,
+            **replacements,
+        }.items():
+            self.enterContext(mock.patch(f"agent_api.{name}", value))
 
         # Entering the client runs the lifespan
         return self.enterContext(TestClient(app))
+
+
+class TestChat(ApiTest):
+
+    def start_api(self, ask_agent, limit=100, timeout=30.0):
+        """The API in this process, with ask_agent as the agent."""
+
+        return self.start_with(
+            **{
+                "main.ask_agent": ask_agent,
+                "main.RATE_LIMIT_PER_MINUTE": limit,
+                "main.CHAT_TIMEOUT": timeout,
+            }
+        )
 
     def test_it_returns_the_agents_last_message(self):
         ask = mock.AsyncMock(return_value=run_with("It's late.", "get_current_time"))
@@ -166,6 +182,177 @@ class TestChat(unittest.TestCase):
             client.get("/x%0Afake%20line")
 
         self.assertNotIn("\n", logs.output[0])
+
+
+def note(finding, verified=True):
+    return {
+        "source": "https://a.example/",
+        "finding": finding,
+        "evidence": "E",
+        "verified": verified,
+        "explanation": "Because.",
+    }
+
+
+def stream_events(response) -> list[dict]:
+    """The events in a stream that has ended."""
+
+    return [
+        json.loads(line.removeprefix("data: "))
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+
+
+class TestResearch(ApiTest):
+
+    def start_api(self, research_agent, limit=100, runs=2, timeout=30.0):
+        """The API in this process, with research_agent as the agent."""
+
+        self.report = mock.Mock(return_value="## Report")
+
+        return self.start_with(
+            **{
+                "research.research_agent": research_agent,
+                "research.generate_report": self.report,
+                "research.RESEARCH_TIMEOUT": timeout,
+                "main.RATE_LIMIT_PER_MINUTE": limit,
+                "main.MAX_RESEARCH_RUNS": runs,
+            }
+        )
+
+    def research(self, client, topic="Agents"):
+        return client.post("/research", json={"topic": topic})
+
+    def test_it_streams_the_agents_events_then_the_report(self):
+        notes = [note("F1"), note("F2", verified=False)]
+
+        def agent(topic, on_event):
+            on_event({"type": "plan", "plan": f"About {topic}"})
+            return ResearchResult("", "Done.", notes)
+
+        client = self.start_api(agent)
+
+        with self.assertLogs("agent", "INFO") as logs:
+            response = self.research(client, "  Agents ")
+            events = stream_events(response)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["content-type"].split(";")[0], "text/event-stream")
+        self.assertEqual(
+            events,
+            [
+                {"type": "plan", "plan": "About Agents"},
+                {"type": "writing"},
+                {"type": "complete", "report": "## Report", "answer": "Done.", "notes": notes},
+            ],
+        )
+        # Only from what was verified
+        self.report.assert_called_once_with("Agents", [notes[0]])
+
+        lines = "\n".join(logs.output)
+        self.assertRegex(lines, "research_ended request_id=.* outcome=complete notes=2 verified=1")
+        self.assertNotIn("Agents", lines)
+
+    def test_without_verified_findings_there_is_no_report(self):
+        result = ResearchResult("", "Maybe.", [note("F", verified=False)])
+        client = self.start_api(mock.Mock(return_value=result))
+
+        events = stream_events(self.research(client))
+
+        self.assertEqual([event["type"] for event in events], ["complete"])
+        self.assertEqual((events[0]["report"], events[0]["answer"]), ("", "Maybe."))
+        self.report.assert_not_called()
+
+    def test_a_failure_is_an_event_that_hides_the_details(self):
+        for error, message in [
+            (APITimeoutError(MODEL_REQUEST), "too long"),
+            (APIConnectionError(message="secret", request=MODEL_REQUEST), "isn't available"),
+            (RuntimeError("secret"), "went wrong"),
+        ]:
+            with self.subTest(failure=type(error).__name__):
+                client = self.start_api(mock.Mock(side_effect=error))
+
+                with self.assertLogs("agent", "ERROR"):
+                    response = self.research(client)
+
+                (event,) = stream_events(response)
+                self.assertEqual(event["type"], "error")
+                self.assertIn(message, event["message"])
+                self.assertNotIn("secret", response.text)
+
+    def test_a_topic_that_doesnt_fit_never_reaches_the_agent(self):
+        agent = mock.Mock()
+        client = self.start_api(agent)
+
+        for topic in ["", "  \n ", "x" * (MAX_TASK_LENGTH + 1), None]:
+            with self.subTest(topic=str(topic)[:5]):
+                self.assertEqual(self.research(client, topic).status_code, 422)
+
+        # As a form on another website would send it. Only JSON is accepted, and
+        # a browser asks the API before it sends JSON to another site
+        form = client.post(
+            "/research", content='{"topic": "x"}', headers={"Content-Type": "text/plain"}
+        )
+        self.assertEqual(form.status_code, 422)
+        agent.assert_not_called()
+
+    def test_researches_count_for_the_rate_limit(self):
+        client = self.start_api(
+            mock.Mock(return_value=ResearchResult("", "Done.", [])), limit=1
+        )
+
+        self.assertEqual(self.research(client).status_code, 200)
+        self.assertEqual(self.research(client).status_code, 429)
+
+    def test_the_time_limit_ends_the_stream_and_the_run_frees_its_place_later(self):
+        go_on, ended = threading.Event(), threading.Event()
+
+        def agent(topic, on_event):
+            # As in a model call: it can't be interrupted
+            go_on.wait(10)
+            try:
+                on_event({"type": "step"})
+            finally:
+                ended.set()
+
+        client = self.start_api(agent, runs=1, timeout=0.1)
+
+        with self.assertLogs("agent", "INFO") as logs:
+            (event,) = stream_events(self.research(client))
+            self.assertIn("took too long", event["message"])
+
+            # The first one is still working, so there's no place for another
+            self.assertEqual(self.research(client).status_code, 503)
+
+            go_on.set()
+            ended.wait(10)
+            for _ in range(100):
+                if self.research(client).status_code == 200:
+                    break
+                time.sleep(0.01)
+            else:
+                self.fail("Its place was never freed")
+
+        self.assertIn("outcome=stopped", "\n".join(logs.output))
+
+
+@unittest.skipUnless(FRONTEND.is_dir(), "The web page isn't built")
+class TestPage(ApiTest):
+
+    def test_the_page_and_the_api_are_at_the_same_address(self):
+        client = self.start_with()
+
+        page = client.get("/")
+        self.assertIn('<div id="root">', page.text)
+        self.assertEqual(page.headers["cache-control"], "no-cache")
+
+        script = re.search(r'src="(/assets/[^"]+\.js)"', page.text)
+        assert script
+        self.assertIn("javascript", client.get(script[1]).headers["content-type"])
+
+        self.assertEqual(client.get("/health").json(), {"status": "ok"})
+        self.assertEqual(client.get("/missing").status_code, 404)
 
 
 class TestRateLimiter(unittest.TestCase):
@@ -362,6 +549,78 @@ class TestRunningApi(FakeServerTest):
         ]
 
         self.assertEqual(statuses, [200, 429])
+
+    def open_research(self, api):
+        """Starts a research. Returns (connection, response) after its first event."""
+
+        connection = http.client.HTTPConnection(api.url.removeprefix("http://"), timeout=30)
+        self.addCleanup(connection.close)
+        connection.request(
+            "POST",
+            "/research",
+            json.dumps({"topic": "Agents"}),
+            {"Content-Type": "application/json"},
+        )
+        response = connection.getresponse()
+
+        if response.status == 200:
+            self.assertEqual(response.readline(), b'data: {"type":"planning"}\n')
+
+        return connection, response
+
+    def test_a_research_goes_through_the_model(self):
+        server = self.start_server(text_reply("1. Look"), text_reply("Nothing found."))
+        api = self.start_api(server)
+
+        _, response = self.open_research(api)
+        stream = response.read().decode()
+
+        events = [json.loads(line[6:]) for line in stream.splitlines() if line]
+        self.assertEqual(
+            events,
+            [
+                {"type": "plan", "plan": "1. Look"},
+                {"type": "step", "step": 1, "max_steps": 12},
+                {"type": "complete", "report": "", "answer": "Nothing found.", "notes": []},
+            ],
+        )
+
+    def test_closing_the_page_ends_the_research(self):
+        api = self.start_api(
+            self.start_server("hang"),
+            RESEARCH_LLM_TIMEOUT="1",
+            MAX_RESEARCH_RUNS="1",
+            RATE_LIMIT_PER_MINUTE="1000",
+        )
+
+        connection, response = self.open_research(api)
+        response.close()
+        connection.close()
+
+        # Its place is free once the model call it was in has ended
+        for _ in range(100):
+            _, response = self.open_research(api)
+            if response.status == 200:
+                break
+            self.assertEqual(response.status, 503)
+            time.sleep(0.05)
+        else:
+            self.fail("Its place was never freed")
+
+        output = api.stop()
+
+        self.assertRegex(output, "research_ended .* outcome=stopped")
+        self.assertNotIn("Traceback", output)
+
+    def test_a_research_in_progress_doesnt_keep_the_server_from_stopping(self):
+        api = self.start_api(self.start_server("hang"), RESEARCH_LLM_TIMEOUT="60")
+        self.open_research(api)
+
+        start = time.monotonic()
+        api.stop()
+
+        # Docker kills a container after 10 seconds
+        self.assertLess(time.monotonic() - start, 9)
 
     def test_a_setting_that_isnt_a_number_stops_the_start(self):
         result = subprocess.run(
