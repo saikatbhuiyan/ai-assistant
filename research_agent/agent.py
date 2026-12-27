@@ -6,6 +6,18 @@ calling any.
 The tools are described to the model with the API's tools parameter, rather
 than in the prompt as planner.py at the project's top level does, and the
 model replies with tool calls.
+
+It reports what it's doing as events, dicts with a type, to a function it's
+given. The terminal program prints them and the web page shows them, so the
+agent doesn't need to know about either:
+
+    planning                            it's writing the plan
+    plan         plan                   the plan is ready
+    step         step, max_steps        the model is deciding what to do next
+    tool         name, arguments        a tool starts. arguments is JSON text
+    tool_done    name, error            it's finished. error is None if it worked
+    note         note                   a finding was stored, verified or not
+    step_limit   max_steps              no steps left, so it answers now
 """
 
 import json
@@ -69,7 +81,7 @@ def _read_web_page(research, url):
     # The model asks, the program decides. qwen3:1.7b made up every URL it
     # read in tests, and a page could name one to send it anywhere
     if url not in research.sources:
-        return not_a_source(url, research.sources)
+        raise PermissionError(not_a_source(url, research.sources))
 
     text = read_web_page(url)
     research.pages[url] = text
@@ -142,11 +154,12 @@ TOOLS = [
 ]
 
 
-def run_tool(name, arguments, research) -> str:
+def run_tool(name, arguments, research) -> tuple[str, str | None]:
     """
-    Runs one tool call and returns its result as text for the model.
+    Runs one tool call. Returns its result as text for the model, and what went
+    wrong, or None if it worked.
 
-    A failure is returned as "Error: ...", like a result, so the model can try
+    A failure is also in the text, as "Error: ...", so the model can try
     something else instead of the agent stopping.
 
     Args:
@@ -154,48 +167,62 @@ def run_tool(name, arguments, research) -> str:
         arguments (str): Its arguments, as JSON text.
         research (Research): This run's state, which the tools read and add to.
     """
-    function = AVAILABLE_TOOLS.get(name)
-
-    if function is None:
-        return f"Error: unknown tool {name!r}"
-
     try:
+        function = AVAILABLE_TOOLS.get(name)
+        if function is None:
+            raise ValueError(f"unknown tool {name!r}")
         kwargs = json.loads(arguments or "{}")
         if not isinstance(kwargs, dict):
             raise ValueError("the arguments must be a JSON object")
         result = function(research, **kwargs)
     except Exception as error:
         # Bad arguments, a page that won't load, a refused address
-        return f"Error: {type(error).__name__}: {error}"
+        # Some errors have no text, which would look like no error
+        kind = type(error).__name__
+        return f"Error: {kind}: {error}", str(error) or kind
 
-    return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+    if not isinstance(result, str):
+        result = json.dumps(result, ensure_ascii=False)
+
+    return result, None
 
 
 def not_a_source(url, sources) -> str:
     """The error for a page that no search returned."""
 
     if not sources:
-        return f"Error: {url} wasn't in any search result. Use search_web first."
+        return f"{url} wasn't in any search result. Use search_web first."
 
     allowed = "\n".join(sorted(sources)[:LISTED_SOURCES])
 
     return (
-        f"Error: {url} wasn't in any search result. Only pages search_web "
+        f"{url} wasn't in any search result. Only pages search_web "
         f"returned can be read, such as:\n{allowed}"
     )
 
 
-def research_agent(user_request, max_steps=MAX_STEPS) -> ResearchResult:
+def ignore(event):
+    """For a caller that doesn't need the events."""
+
+
+def research_agent(user_request, max_steps=MAX_STEPS, on_event=ignore) -> ResearchResult:
     """
     Plans, then researches the request with the tools as the model decides.
+
+    Args:
+        user_request (str): What to research.
+        max_steps (int): How many times the model may reply.
+        on_event: Called with each event listed at the top of this file. If it
+        raises, the research stops with that error.
 
     Returns:
         ResearchResult: The plan, the model's answer, and its notes. If it's
         still calling tools after max_steps replies, it's asked to answer from
         what it has, and the answer says so.
     """
+    on_event({"type": "planning"})
     plan = create_research_plan(user_request)
-    print("Research plan:\n" + plan + "\n")
+    on_event({"type": "plan", "plan": plan})
 
     # Punctuation after a URL, as in "read https://a.example/x, then...", isn't
     # part of it
@@ -215,7 +242,7 @@ def research_agent(user_request, max_steps=MAX_STEPS) -> ResearchResult:
     ]
 
     for step in range(max_steps):
-        print(f"Agent step {step + 1}")
+        on_event({"type": "step", "step": step + 1, "max_steps": max_steps})
         message = ask(messages, tools=TOOLS)
 
         # Kept, tool calls included, so the model sees what it asked for
@@ -226,12 +253,21 @@ def research_agent(user_request, max_steps=MAX_STEPS) -> ResearchResult:
 
         # One reply can ask for several tools
         for call in message.tool_calls:
-            print(f"Calling tool: {call.function.name} {call.function.arguments}")
-            result = run_tool(call.function.name, call.function.arguments, research)
+            name, arguments = call.function.name, call.function.arguments
+            stored = len(research.notes)
+
+            on_event({"type": "tool", "name": name, "arguments": arguments})
+            result, error = run_tool(name, arguments, research)
+            on_event({"type": "tool_done", "name": name, "error": error})
+
+            for note in research.notes[stored:]:
+                on_event({"type": "note", "note": note.copy()})
+
             messages.append(
                 {"role": "tool", "tool_call_id": call.id, "content": result}
             )
 
+    on_event({"type": "step_limit", "max_steps": max_steps})
     messages.append(
         {
             "role": "user",

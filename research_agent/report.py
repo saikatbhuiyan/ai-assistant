@@ -4,7 +4,9 @@ from research_agent.llm import ask
 
 REPORT_PROMPT = """You are a professional research report writer. Write a clear,
 structured report using only the supplied verified research findings. Do not
-invent facts or sources. If the findings aren't enough for a section, say so."""
+invent facts or sources. If the findings aren't enough for a section, say so.
+Use Markdown: a ## heading for each section, bullet points for the key findings,
+and no HTML."""
 
 SECTIONS = [
     "Executive summary",

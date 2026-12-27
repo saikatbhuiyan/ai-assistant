@@ -17,7 +17,8 @@ The code talks to Ollama through its OpenAI-compatible API, so it can also run a
 | LangGraph agent | `graph_agent/` | The multi-step agent rebuilt as a LangGraph graph, asking you to approve each tool |
 | Research agent | `research_agent/` | Plans, searches the web, reads pages, checks its findings against them, and writes a report |
 | LangChain | `langchain_agent/` | A chain built with LCEL, an agent with `create_agent` that uses the MCP servers' tools and searches your notes, and RAG |
-| HTTP API | `agent_api/`, `Dockerfile` | The LangChain agent as a FastAPI service, with health checks, a time limit, a rate limit, and request IDs. Runs with or without Docker |
+| Research web page | `frontend/`, `agent_api/` | Enter a topic, watch the research agent work, and read its report. Built with React and shadcn/ui |
+| HTTP API | `agent_api/`, `Dockerfile` | The LangChain agent and the research agent as a FastAPI service, with health checks, time limits, a rate limit, and request IDs. Runs with or without Docker |
 | Evaluation | `evaluation/` | Asks the agent questions with known right behaviour, and scores its tool calls and answers |
 | CrewAI crew | `crew_agent/` | The research, coding, and review workflow written with CrewAI, with a manager, memory, and the MCP time server |
 | Multiple MCP servers | `mcp_tools/mcp_manager.py` | A tool registry sends each tool call to the server that offers it |
@@ -34,7 +35,8 @@ The code talks to Ollama through its OpenAI-compatible API, so it can also run a
 - **Ollama**, running locally, with:
   - a chat model, for example `qwen3:4b`
   - the embedding model `nomic-embed-text`, needed only for `rag.py`
-- **Docker**, only to run the API in a container
+- **Node.js 24**, only for the web page. Tested on 24.12. Docker doesn't need it
+- **Docker**, only to run the API and the page in a container
 
 ## Setup
 
@@ -68,10 +70,13 @@ The code talks to Ollama through its OpenAI-compatible API, so it can also run a
    | `MCP_TOKEN` | any long random text | Used only by `auth_example.py` |
    | `MANAGER_MODEL` | `qwen3:4b` | Optional. CrewAI crew only: the manager's model, if not `MODEL`. `qwen3:1.7b` is too small for it |
    | `REASONING_EFFORT` | `none` | Optional. CrewAI crew only. `none`, the default, turns Qwen3's thinking off. Leave it empty for a model that doesn't accept the setting |
-   | `LLM_MAX_ATTEMPTS` | `3` | Optional. Multi-agent system and LangChain only: tries per model call, counting the first |
+   | `LLM_MAX_ATTEMPTS` | `3` | Optional. Multi-agent system, LangChain, and research agent only: tries per model call, counting the first |
    | `LLM_TIMEOUT` | `180` | Optional. Multi-agent system and LangChain only: seconds to wait for each try. Keep it above your model's slowest normal reply |
+   | `RESEARCH_LLM_TIMEOUT` | `600` | Optional. Research agent only, instead of `LLM_TIMEOUT`: its prompts contain whole web pages, so its replies take longer |
    | `CHAT_TIMEOUT` | `180` | Optional. HTTP API and evaluation only: seconds to wait for an answer, including every model call and tool |
-   | `RATE_LIMIT_PER_MINUTE` | `10` | Optional. HTTP API only: questions one client may ask per minute |
+   | `RESEARCH_TIMEOUT` | `3600` | Optional. Web page only: seconds one research may take, with its report |
+   | `MAX_RESEARCH_RUNS` | `2` | Optional. Web page only: how many researches may run at once, for everyone together |
+   | `RATE_LIMIT_PER_MINUTE` | `10` | Optional. HTTP API only: questions and researches one client may start per minute |
    | `DOCKER_BASE_URL` | `http://host.docker.internal:11434/v1` | Optional. Docker only: replaces `BASE_URL` in the container. The default is Ollama on this computer |
    | `TZ` | `Europe/Paris` | Optional. Your time zone, for Docker: a container uses UTC without it. Leave the line out rather than empty |
 
@@ -181,15 +186,43 @@ python -m langchain_agent.memory_demo    # The same two messages, without and wi
 
 Searching the notes needs `nomic-embed-text` (`ollama pull nomic-embed-text`). The agent only needs it when it searches them.
 
+### Research web page
+
+Build the page once, and again after changing it:
+
+```bash
+cd frontend
+npm install
+npm run build
+cd ..
+```
+
+Then start the server and open `http://127.0.0.1:8000`:
+
+```bash
+python -m agent_api.main
+```
+
+Enter a topic, and the page shows each thing the agent does while it does it. At the end there's the report, each finding with the sentence and the page it came from, and buttons to copy or download the report. **Stop**, or closing the page, stops the agent too. Reloading the page loses the research, because nothing is stored.
+
+How long it takes depends on the model. With `qwen3.8:27b`, one broad topic took more than 17 minutes, and single replies up to 158 seconds. `qwen3:4b` is faster, and `qwen3:1.7b` is too small: see "Research agent" above.
+
+To work on the page, leave the server running, and start this in a second terminal. It opens the page at `http://localhost:5173`, and shows every change at once:
+
+```bash
+cd frontend
+npm run dev
+```
+
 ### HTTP API
 
 ```bash
 python -m agent_api.main
 ```
 
-This serves the LangChain agent, with the MCP servers' tools and your notes, at `http://127.0.0.1:8000`. `--port` changes the port, which is needed if the weather server is running over HTTP, since it uses 8000 too. Press Ctrl+C to stop it.
+This serves the LangChain agent, with the MCP servers' tools and your notes, and the research agent, at `http://127.0.0.1:8000`. `--port` changes the port, which is needed if the weather server is running over HTTP, since it uses 8000 too. Press Ctrl+C to stop it.
 
-Open `http://127.0.0.1:8000/docs` to try it in the browser, or:
+Open `http://127.0.0.1:8000/docs` to try `/chat` in the browser, or:
 
 ```bash
 curl http://127.0.0.1:8000/chat \
@@ -203,9 +236,11 @@ curl http://127.0.0.1:8000/chat \
 
 | Endpoint | What it does |
 | --- | --- |
-| `POST /chat` | Asks the agent one question. It doesn't remember earlier ones |
+| `GET /` | The research web page, if it's built |
+| `POST /research` | Researches a topic. The answer is a stream of events, one for each thing the agent does, and the last one has the report |
+| `POST /chat` | Asks the LangChain agent one question. It doesn't remember earlier ones |
 | `GET /health` | Is the API running? Always `{"status": "ok"}` |
-| `GET /ready` | Could the agent answer now? 503 with the reasons if not, such as a stopped Ollama |
+| `GET /ready` | Could the agents answer now? 503 with the reasons if not, such as a stopped Ollama |
 
 | Status of `/chat` | Meaning |
 | --- | --- |
@@ -217,6 +252,16 @@ curl http://127.0.0.1:8000/chat \
 | 503 | The model server can't be reached |
 | 504 | No answer within `CHAT_TIMEOUT` |
 
+To see the events of a research, use `curl -N`, which shows them as they arrive:
+
+```bash
+curl -N http://127.0.0.1:8000/research \
+  -H "Content-Type: application/json" \
+  -d '{"topic": "What the Model Context Protocol is"}'
+```
+
+`/research` answers 422 and 429 for the same reasons, and 503 when `MAX_RESEARCH_RUNS` are already running. A failure after the start is the event `error`, because the status was sent long before.
+
 Every response has an `X-Request-ID` header. Search the log for it to find everything about that request. With `qwen3.8:27b`, answers took 4 to 27 seconds.
 
 **This is for learning only.** It has no login and no HTTPS, so it listens only on `127.0.0.1`, which other computers can't reach.
@@ -227,7 +272,7 @@ Every response has an `X-Request-ID` header. Search the log for it to find every
 docker compose up --build
 ```
 
-The API is then at the same address, and uses Ollama on your computer. `docker compose ps` shows whether it's healthy, which means `/ready` says so. Press Ctrl+C to stop it, and run `docker compose down` to remove the container. After changing the code, use `--build` again, or the old code keeps running.
+This builds the web page too. The page and the API are then at the same address, and use Ollama on your computer. `docker compose ps` shows whether it's healthy, which means `/ready` says so. Press Ctrl+C to stop it, and run `docker compose down` to remove the container. After changing the code, use `--build` again, or the old code keeps running.
 
 Set `TZ` in `.env`, or the agent gives the time in UTC. On Linux, Ollama must also accept connections from the container: start it with `OLLAMA_HOST=0.0.0.0`, and keep port 11434 closed to other computers with a firewall.
 
@@ -537,7 +582,24 @@ POST /chat → valid? → under the rate limit? → agent, within CHAT_TIMEOUT �
 - **Request IDs.** Each request gets one, and every log line about it has it, so lines from several requests can be told apart. The log has the message's length, not its text.
 - **Rate limit.** A sliding window over the last 60 seconds for each client address. The API ignores the `X-Forwarded-For` header, which a client could use to claim another address.
 
-**Docker.** The `Dockerfile` copies `requirements.txt` before the code, so a change in the code doesn't install everything again, and runs the API as a normal user, not root. `.dockerignore` keeps everything out of the image except the folders the API needs, so `.env` can't end up in it. Settings are given when the container starts. In a container, `localhost` is the container itself, so `docker-compose.yml` replaces `BASE_URL` with `host.docker.internal`, which is your computer.
+**Research web page.** The research agent stays as it is. It only tells a function what it's doing, as events such as `{"type": "tool", "name": "search_web", …}`. The terminal program prints them, and the API sends them to the page:
+
+```text
+agent, in a thread ──► queue ──► POST /research ──► browser ──► state ──► page
+      event                    one line per event    fetch     reduce()   React
+```
+
+- **Only what happens is shown.** The page changes when an event arrives, never because time has passed. If the agent hangs, the page shows what it's hanging on.
+- **A thread for each research.** The agent is normal, blocking code. In the server's own thread, it would hold up every other request for minutes.
+- **Stopping.** When the connection closes, the agent's next event raises an error in its thread, which ends the run. A thread can't be interrupted, so a model call that has started is finished first, and only then is the place free for another research.
+- **POST, not the lesson's GET.** Any website you visit can make the browser send a GET to `127.0.0.1`, for example as the address of an image, and each would start a research. For a POST with JSON, the browser asks the server first, and it doesn't agree. That's also why the page reads the stream with `fetch`: the browser's `EventSource` can only send a GET, and it starts again by itself when the stream ends.
+- **No report without evidence.** If no finding was verified, the page says so and shows the agent's own answer as unchecked, not as a report.
+- **Text from the web isn't trusted.** The report is Markdown and is never inserted as HTML, so a script in it is shown, not run. Images aren't loaded: a web page could get the model to add one whose address sends what it found to someone else.
+- **One address.** FastAPI serves the built page, so no other website has to be allowed to use the API. In development, Vite passes the page's requests on to it.
+
+`frontend/src/components/ui/` has shadcn/ui's components. They're copied into the project instead of installed, so they can be changed. Add another with `npx shadcn@latest add <name>` in `frontend/`.
+
+**Docker.** The `Dockerfile` builds the page with Node first and copies only the result into the image. It copies `requirements.txt` before the code, so a change in the code doesn't install everything again, and runs the API as a normal user, not root. `.dockerignore` keeps everything out of the image except the folders the API needs, so `.env` can't end up in it. Settings are given when the container starts. In a container, `localhost` is the container itself, so `docker-compose.yml` replaces `BASE_URL` with `host.docker.internal`, which is your computer.
 
 **Time zones.** A container's clock uses UTC. The MCP client passes `TZ` on to the servers it starts, since MCP gives them only a few environment variables, and the time server's answer names its zone.
 
@@ -573,7 +635,7 @@ POST /chat → valid? → under the rate limit? → agent, within CHAT_TIMEOUT �
 │   └── parallel_demo.py  # Times simulated workers run one by one and together
 ├── research_agent/
 │   ├── main.py           # Asks for a request, prints the answer, findings, and report
-│   ├── agent.py          # The loop: the model calls tools until it answers
+│   ├── agent.py          # The loop: the model calls tools until it answers, and each event is reported
 │   ├── planner.py        # The research plan
 │   ├── notes.py          # Research notes, verified when they're added
 │   ├── report.py         # The report, from verified findings only
@@ -592,12 +654,27 @@ POST /chat → valid? → under the rate limit? → agent, within CHAT_TIMEOUT �
 │   ├── memory_demo.py    # The same messages without and with the conversation
 │   └── model.py          # The chat model, from .env, with a timeout
 ├── agent_api/
-│   ├── main.py           # The FastAPI app: /chat, /health, and /ready, and the command that serves it
-│   ├── agent.py          # Starts the MCP servers and builds the agent
+│   ├── main.py           # The FastAPI app: the page, /research, /chat, /health, and /ready, and the command that serves it
+│   ├── research.py       # Runs the research agent in a thread and passes on its events
+│   ├── agent.py          # Starts the MCP servers and builds the LangChain agent
 │   ├── schemas.py        # What a request and a response look like
 │   ├── readiness.py      # Checks the model server, the model, and the MCP servers
-│   ├── rate_limit.py     # Questions per client per minute
-│   └── config.py         # The time limit and the rate limit, from .env
+│   ├── rate_limit.py     # Questions and researches per client per minute
+│   └── config.py         # The time limits, the rate limit, and how many researches may run, from .env
+├── frontend/             # The web page
+│   ├── src/
+│   │   ├── App.tsx       # The page: which card is shown when
+│   │   ├── lib/
+│   │   │   ├── api.ts    # Sends the topic and reads the stream; the events' types
+│   │   │   └── research-state.ts # What the page shows after each event
+│   │   ├── hooks/
+│   │   │   └── use-research.ts # Start and stop, for React
+│   │   ├── components/   # The form, progress, report, and findings
+│   │   │   └── ui/       # shadcn/ui's components
+│   │   └── index.css     # Colours, and how the report looks
+│   ├── vite.config.ts    # The build, the development server, and the tests
+│   ├── components.json   # shadcn/ui's settings
+│   └── package.json
 ├── evaluation/
 │   ├── main.py           # Asks each question and prints the score
 │   ├── cases.py          # The questions and what the agent should do
@@ -641,7 +718,7 @@ POST /chat → valid? → under the rate limit? → agent, within CHAT_TIMEOUT �
 ├── data/                 # Text files for the file commands
 ├── knowledge/            # Documents for the RAG assistants and search_knowledge
 ├── tests/                # Unit tests
-├── Dockerfile            # The image for the API
+├── Dockerfile            # The image for the API and the page
 ├── .dockerignore         # What goes into the image
 ├── docker-compose.yml    # Runs the API in a container, with settings from .env
 ├── requirements.txt
@@ -656,6 +733,14 @@ python -m unittest
 ```
 
 The tests don't call a model, so they don't need Ollama, and the research agent's tests fake the web. The LangChain tests run each program against a fake OpenAI-compatible server on `127.0.0.1`, which can ask for tools and return embeddings. The API's tests do the same with the real API on a free port, and the evaluation's with the evaluation. Some start the local MCP servers. They report `OK (expected failures=3)`. Each of the three expected failures marks a known limitation, such as keyword matching treating "Explain time complexity" as a time request. They're there to show those limits are real.
+
+The web page has its own tests. They don't need the server:
+
+```bash
+cd frontend
+npm test
+npm run lint
+```
 
 The CrewAI tests run only in `.venv-crew`, and are skipped in `.venv`:
 
@@ -674,7 +759,8 @@ The CrewAI tests run only in `.venv-crew`, and are skipped in `.venv`:
 - **RAG uses only the single best document.** It always returns something, even for unrelated questions, so the prompt tells the model to say when the answer isn't in it. Questions spanning two documents get partial answers.
 - **The API has no login.** Anyone who can reach it can use the model, so it's reachable only from this computer. Before opening it to others, it needs at least a login, HTTPS, and limits per user instead of per address.
 - **The API doesn't restart a dead MCP server.** `/ready` reports it, and restarting the API starts it again.
-- **A client that gives up doesn't stop the agent.** The run continues until it's finished or `CHAT_TIMEOUT` is over.
+- **A client that gives up doesn't stop `/chat`.** The run continues until it's finished or `CHAT_TIMEOUT` is over. `/research` does stop, after the model call it's in.
+- **A research isn't stored.** Reloading the page, or losing the connection, loses it. Keeping it would need a job that runs without the page, and a database.
 - **Embeddings are recomputed every time `rag.py` starts.** Nothing is stored between runs.
 
 ## Dependencies
@@ -690,11 +776,23 @@ The CrewAI tests run only in `.venv-crew`, and are skipped in `.venv`:
 | `langchain-openai` | The chat model and embeddings in `langchain_agent/` |
 | `langchain` | `create_agent` and its middleware |
 | `langchain-text-splitters` | Splitting documents into chunks |
-| `fastapi` | The HTTP API in `agent_api/` |
+| `fastapi` | The HTTP API in `agent_api/`, and serving the web page |
 | `uvicorn` | The server that runs it |
 | `requests` | The research agent's web requests |
 | `beautifulsoup4` | Reading search results and web pages' text |
 | `crewai` | The crew in `crew_agent/`. In `requirements-crew.txt`, for `.venv-crew` only |
+
+The web page's packages are in `frontend/package.json`:
+
+| Package | Used for |
+| --- | --- |
+| `react`, `react-dom` | The page |
+| `shadcn`, `radix-ui`, `class-variance-authority`, `cn`, `tw-animate-css` | shadcn/ui's components |
+| `tailwindcss` | Styles |
+| `lucide-react`, `@fontsource-variable/geist` | Icons, and the font, which is served with the page |
+| `react-markdown`, `remark-gfm` | Showing the report, with tables |
+| `vite`, `typescript`, `eslint`, `prettier` | Building and checking the page |
+| `vitest`, `jsdom`, `@testing-library/*` | Its tests |
 
 ## Naming note
 

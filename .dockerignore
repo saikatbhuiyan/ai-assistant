@@ -9,6 +9,12 @@
 !multi_agent
 !tools
 !knowledge
+!research_agent
+!frontend
+
+# Made again in the image, for its own system
+frontend/node_modules
+frontend/dist
 
 **/__pycache__
 **/.DS_Store

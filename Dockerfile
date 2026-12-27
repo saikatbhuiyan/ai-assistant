@@ -1,3 +1,16 @@
+# Builds the web page. Only the built files are taken from it below, so Node and
+# its packages don't end up in the image
+FROM node:24-slim AS page
+
+WORKDIR /frontend
+
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+
+COPY frontend .
+RUN npm run build
+
+
 FROM python:3.14-slim
 
 WORKDIR /app
@@ -9,6 +22,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Only what .dockerignore lets through
 COPY . .
+COPY --from=page /frontend/dist frontend/dist
 
 # Not root, so a program that's broken into can do less
 RUN useradd --create-home appuser
