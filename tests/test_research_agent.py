@@ -4,14 +4,15 @@ import contextlib
 import io
 import json
 import socket
-from datetime import date
+import threading
 import unittest
+from datetime import date
 from unittest import mock
 
 import requests
 from openai.types.chat import ChatCompletionMessage
 
-from research_agent import agent, main, tools
+from research_agent import agent, llm, main, tools
 from research_agent.agent import MAX_STEPS, Research, research_agent, run_tool
 from research_agent.notes import (
     MIN_EVIDENCE_CHARACTERS,
@@ -289,11 +290,11 @@ class FakeTools(unittest.TestCase):
     def setUp(self):
         self.search = self.enterContext(
             mock.patch.object(
-                agent, "search_web", autospec=True, return_value=SEARCH_RESULTS
+                tools, "search_web", autospec=True, return_value=SEARCH_RESULTS
             )
         )
         self.read = self.enterContext(
-            mock.patch.object(agent, "read_web_page", autospec=True, return_value=PAGE)
+            mock.patch.object(tools, "read_web_page", autospec=True, return_value=PAGE)
         )
 
 
@@ -646,6 +647,52 @@ class TestResearchAgent(FakeTools):
             result.answer.startswith(f"I stopped searching after {MAX_STEPS} steps")
         )
         self.assertTrue(result.answer.endswith("Partial."))
+
+
+class TestUsage(unittest.TestCase):
+
+    def ask(self, prompt_tokens=None, completion_tokens=None):
+        """One ask(), with a reply that reports these tokens, or none."""
+
+        usage = prompt_tokens and mock.Mock(
+            prompt_tokens=prompt_tokens, completion_tokens=completion_tokens
+        )
+        response = mock.MagicMock(usage=usage)
+
+        with mock.patch.object(
+            llm.client.chat.completions, "create", return_value=response
+        ):
+            llm.ask([])
+
+    def test_calls_and_tokens_are_added_up(self):
+        with llm.measure_usage() as usage:
+            self.ask(100, 10)
+            self.ask(300, 20)
+            self.ask(200, 5)
+
+        self.assertEqual(usage, llm.Usage(3, 600, 35, largest_prompt=300))
+
+    def test_a_server_that_doesnt_report_tokens_still_counts_calls(self):
+        with llm.measure_usage() as usage:
+            self.ask()
+
+        self.assertEqual(usage, llm.Usage(calls=1))
+
+    def test_only_calls_inside_the_block_count(self):
+        self.ask(100, 10)
+        with llm.measure_usage() as usage:
+            pass
+        self.ask(100, 10)
+
+        self.assertEqual(usage, llm.Usage())
+
+    def test_another_threads_calls_dont_count(self):
+        with llm.measure_usage() as usage:
+            thread = threading.Thread(target=self.ask, args=(100, 10))
+            thread.start()
+            thread.join()
+
+        self.assertEqual(usage, llm.Usage())
 
 
 class TestMain(unittest.TestCase):

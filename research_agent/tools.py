@@ -134,7 +134,13 @@ def read_web_page(url) -> str:
         response.close()
         raise ValueError(f"Not a web page: {content_type}")
 
-    soup = BeautifulSoup(read_limited(response), "html.parser")
+    return page_text(read_limited(response))
+
+
+def page_text(html) -> str:
+    """The page's readable text, up to 12,000 characters."""
+
+    soup = BeautifulSoup(html, "html.parser")
 
     # Code and styling, not text
     for element in soup(["script", "style", "noscript"]):

@@ -24,11 +24,12 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import date
+from typing import Any
 
+from research_agent import tools
 from research_agent.llm import ask
 from research_agent.notes import add_research_note, get_research_notes, verified_notes
 from research_agent.planner import create_research_plan
-from research_agent.tools import read_web_page, search_web
 
 # Model replies, counting the first. Each may call several tools, and storing
 # notes takes replies too
@@ -53,6 +54,8 @@ and list the URLs you used."""
 class Research:
     """What one research run has found. Nothing is shared between runs."""
 
+    # Whose search_web() and read_web_page() it uses
+    web: Any = tools
     # Pages it may read: those in the request, then search results
     sources: set = field(default_factory=set)
     # The text of each page read, by URL, to check evidence against
@@ -72,7 +75,7 @@ class ResearchResult:
 
 
 def _search_web(research, query, max_results=5):
-    results = search_web(query, max_results)
+    results = research.web.search_web(query, max_results)
     research.sources.update(item["url"] for item in results)
     return results
 
@@ -83,7 +86,7 @@ def _read_web_page(research, url):
     if url not in research.sources:
         raise PermissionError(not_a_source(url, research.sources))
 
-    text = read_web_page(url)
+    text = research.web.read_web_page(url)
     research.pages[url] = text
     return text
 
@@ -205,7 +208,9 @@ def ignore(event):
     """For a caller that doesn't need the events."""
 
 
-def research_agent(user_request, max_steps=MAX_STEPS, on_event=ignore) -> ResearchResult:
+def research_agent(
+    user_request, max_steps=MAX_STEPS, on_event=ignore, web=tools
+) -> ResearchResult:
     """
     Plans, then researches the request with the tools as the model decides.
 
@@ -214,6 +219,8 @@ def research_agent(user_request, max_steps=MAX_STEPS, on_event=ignore) -> Resear
         max_steps (int): How many times the model may reply.
         on_event: Called with each event listed at the top of this file. If it
         raises, the research stops with that error.
+        web: Something with search_web() and read_web_page(), to use instead of
+        the real web. The evaluation gives it saved pages.
 
     Returns:
         ResearchResult: The plan, the model's answer, and its notes. If it's
@@ -227,10 +234,11 @@ def research_agent(user_request, max_steps=MAX_STEPS, on_event=ignore) -> Resear
     # Punctuation after a URL, as in "read https://a.example/x, then...", isn't
     # part of it
     research = Research(
+        web=web,
         sources={
             url.rstrip(".,;:!?")
             for url in re.findall(r"https?://[^\s<>\"')\]]+", user_request)
-        }
+        },
     )
 
     messages = [
