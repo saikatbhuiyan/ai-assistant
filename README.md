@@ -20,6 +20,7 @@ The code talks to Ollama through its OpenAI-compatible API, so it can also run a
 | Research web page | `frontend/`, `agent_api/` | Enter a topic, watch the research agent work, and read its report. Built with React and shadcn/ui |
 | HTTP API | `agent_api/`, `Dockerfile` | The LangChain agent and the research agent as a FastAPI service, with health checks, time limits, a rate limit, and request IDs. Runs with or without Docker |
 | Evaluation | `evaluation/` | Asks the agent questions with known right behaviour, and scores its tool calls and answers |
+| Research evaluation | `evaluation/research/` | Lets the research agent search saved pages, checks its reports for the facts in them, and measures calls, tokens, and time |
 | CrewAI crew | `crew_agent/` | The research, coding, and review workflow written with CrewAI, with a manager, memory, and the MCP time server |
 | Multiple MCP servers | `mcp_tools/mcp_manager.py` | A tool registry sends each tool call to the server that offers it |
 | Resources and prompts | `mcp_tools/weather_server/` | The weather server also lists its cities and offers a report prompt |
@@ -74,7 +75,7 @@ The code talks to Ollama through its OpenAI-compatible API, so it can also run a
    | `LLM_TIMEOUT` | `180` | Optional. Multi-agent system and LangChain only: seconds to wait for each try. Keep it above your model's slowest normal reply |
    | `RESEARCH_LLM_TIMEOUT` | `600` | Optional. Research agent only, instead of `LLM_TIMEOUT`: its prompts contain whole web pages, so its replies take longer |
    | `CHAT_TIMEOUT` | `180` | Optional. HTTP API and evaluation only: seconds to wait for an answer, including every model call and tool |
-   | `RESEARCH_TIMEOUT` | `3600` | Optional. Web page only: seconds one research may take, with its report |
+   | `RESEARCH_TIMEOUT` | `3600` | Optional. Web page and research evaluation only: seconds one research may take, with its report |
    | `MAX_RESEARCH_RUNS` | `2` | Optional. Web page only: how many researches may run at once, for everyone together |
    | `RATE_LIMIT_PER_MINUTE` | `10` | Optional. HTTP API only: questions and researches one client may start per minute |
    | `DOCKER_BASE_URL` | `http://host.docker.internal:11434/v1` | Optional. Docker only: replaces `BASE_URL` in the container. The default is Ollama on this computer |
@@ -284,6 +285,18 @@ python -m evaluation.main --runs 5   # Five times: a model can be right once by 
 ```
 
 It asks the agent the questions in `evaluation/cases.py` and prints `PASS` or `FAIL` for each, how long it took, and what was wrong. Run it after changing the model, a prompt, or a tool. If fewer than 95% pass, it exits with an error, so a script can stop there. With `qwen3.8:27b`, all 10 passed, in about 2 minutes. `qwen3:1.7b` passed them too, so the questions are still easy: add the ones your agent gets wrong.
+
+### Research evaluation
+
+```bash
+python -m evaluation.research.main            # Each request once
+python -m evaluation.research.main --runs 3   # Three times: the model varies
+python -m evaluation.research.main --only 4   # One request, by its number
+```
+
+The same for the research agent, with the requests in `evaluation/research/cases.py`. It searches and reads the saved pages in `evaluation/research/pages/`, not the internet. A request passes if at least one finding was verified and the report has the expected facts. If one fails, its report is shown. At the end, it prints the averages to compare before and after a change: time, model calls, tokens, and verified findings.
+
+It takes long, so use `--only` while you work on one thing. With `qwen3.8:27b` on an M1 Max, the first two requests passed, in 9 and 20 minutes. Only 9 of their 27 findings were verified: the verifier sees the quoted sentence but not the page around it, so it rejects a finding that names the ferry when the sentence says "the ferry", and the agent writes the finding again.
 
 ### CrewAI crew
 
@@ -608,6 +621,13 @@ agent, in a thread ──► queue ──► POST /research ──► browser �
 - **Code checks what code can.** Each expected tool must be called once, with the arguments that matter, and no other tool. One question needs no tool, because an agent that calls everything would otherwise score full marks.
 - **A judge checks the rest.** For a question with many right wordings, the model compares the answer with a reference answer, and says yes or no. The judge is the same model, so it can be wrong: with `qwen3.8:27b`, it judged 7 of 7 test answers correctly, including one that told it to say yes. A reply it can't read counts as wrong.
 
+**Research evaluation.** Real websites change, and DuckDuckGo blocks programs after a while, so a different result could come from them and not from a change in the agent. `evaluation/research/` gives the agent another web, with the same two functions, `search_web` and `read_web_page`. Everything else is the real agent:
+
+- **The pages are invented.** They're about a ferry that doesn't exist, so the model can't know the answers: a right one was read. Copies of real pages would also publish other people's texts in this repository.
+- **Each request tests something different:** facts from one page, facts from two pages, a new price where an old page has another one, a page with a comment that gives AI assistants instructions, and a question that no page answers.
+- **What the user reads is checked.** That's the report, or the agent's answer if no finding was verified, as on the web page. Code looks for the facts in any of the spellings listed. The judge is only asked whether the last question was answered with "the sources don't say".
+- **Tokens are counted per research.** `measure_usage()` in `research_agent/llm.py` counts every model call inside its `with` block. The judge's calls aren't part of the research, so they aren't counted.
+
 **Nothing sent elsewhere.** LangSmith, LangChain's tracing service, is off unless you turn it on with `LANGSMITH_TRACING`. In runs of the chain, the agent, and RAG through a proxy that records outgoing requests, nothing was sent anywhere but the model's server.
 
 **RAG.** Retrieval, then augmentation, then generation: embed the question, pick the document whose embedding is most similar, put that document in the prompt, and ask the model to answer only from it.
@@ -640,7 +660,7 @@ agent, in a thread ──► queue ──► POST /research ──► browser �
 │   ├── notes.py          # Research notes, verified when they're added
 │   ├── report.py         # The report, from verified findings only
 │   ├── tools.py          # search_web and read_web_page
-│   └── llm.py            # The model call they share
+│   └── llm.py            # The model call they share, and the count of its calls and tokens
 ├── langchain_agent/
 │   ├── main.py           # The agent: MCP or local tools and search_knowledge; prints each tool call
 │   ├── agent.py          # create_agent() with the model, the tools, and a limit on replies
@@ -679,7 +699,13 @@ agent, in a thread ──► queue ──► POST /research ──► browser �
 │   ├── main.py           # Asks each question and prints the score
 │   ├── cases.py          # The questions and what the agent should do
 │   ├── checks.py         # Compares the tool calls with the expected ones
-│   └── judge.py          # Asks the model whether an answer matches the reference
+│   ├── judge.py          # Asks the model whether an answer matches the reference
+│   └── research/         # The research agent's evaluation
+│       ├── main.py       # Researches each request, prints the score and the averages
+│       ├── cases.py      # The requests, and what their reports must and mustn't say
+│       ├── checks.py     # Looks for the facts in a report
+│       ├── web.py        # Searches and reads the saved pages
+│       └── pages/        # The saved pages, about an invented ferry
 ├── crew_agent/           # Needs .venv-crew; see "CrewAI crew"
 │   ├── main.py           # Runs the crew and prints the final result
 │   ├── crew.py           # The crew with a manager, the memory crew, and their shared memory
@@ -732,7 +758,7 @@ agent, in a thread ──► queue ──► POST /research ──► browser �
 python -m unittest
 ```
 
-The tests don't call a model, so they don't need Ollama, and the research agent's tests fake the web. The LangChain tests run each program against a fake OpenAI-compatible server on `127.0.0.1`, which can ask for tools and return embeddings. The API's tests do the same with the real API on a free port, and the evaluation's with the evaluation. Some start the local MCP servers. They report `OK (expected failures=3)`. Each of the three expected failures marks a known limitation, such as keyword matching treating "Explain time complexity" as a time request. They're there to show those limits are real.
+The tests don't call a model, so they don't need Ollama, and the research agent's tests fake the web. The LangChain tests run each program against a fake OpenAI-compatible server on `127.0.0.1`, which can ask for tools and return embeddings. The API's tests do the same with the real API on a free port, and the evaluations' with the evaluations. Some start the local MCP servers. They report `OK (expected failures=3)`. Each of the three expected failures marks a known limitation, such as keyword matching treating "Explain time complexity" as a time request. They're there to show those limits are real.
 
 The web page has its own tests. They don't need the server:
 
